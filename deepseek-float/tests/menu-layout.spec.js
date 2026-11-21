@@ -1,6 +1,20 @@
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 const html=readFileSync(new URL('../poc/menu.html',import.meta.url),'utf8');
+
+test('hidden toolbar actions occupy no space and prompts and settings remain reachable',async({page})=>{
+ await page.setViewportSize({width:300,height:180});
+ await page.setContent(readFileSync(new URL('../poc/popup.html',import.meta.url),'utf8').replace('<head>','<head><script>window.__TAURI_INTERNALS__={invoke:()=>Promise.resolve()};</script>'));
+ for(const copy of [false,true])for(const favorite of [false,true]){
+  await page.evaluate(({copy,favorite})=>window.__dsfPrepareSelection('801',[{id:'explain',label:'解释'}],{toolbar_copy_visible:copy,toolbar_favorite_visible:favorite}),{copy,favorite});
+  await expect(page.locator('.bar > [data-preset="copy"]')).toBeVisible({visible:copy});
+  await expect(page.locator('.bar > [data-preset="favorite-selection"]')).toBeVisible({visible:favorite});
+  await expect(page.locator('#prompts [data-preset="explain"]')).toBeVisible();
+  await page.locator('[data-preset="open-more"]').click();
+  await page.evaluate(()=>window.__dsfShowMore());
+  await expect(page.locator('[data-preset="open-settings"]')).toBeVisible();
+ }
+});
 test('selection toolbar keeps copy, favorite and more reachable with long prompt labels',async({page})=>{
  await page.setViewportSize({width:460,height:34});
  await page.setContent(readFileSync(new URL('../poc/popup.html',import.meta.url),'utf8').replace('<head>','<head><script>window.__TAURI_INTERNALS__={invoke:()=>Promise.resolve()};</script>'));

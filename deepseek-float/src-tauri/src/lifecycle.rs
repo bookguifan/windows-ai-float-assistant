@@ -429,6 +429,7 @@ pub fn run() {
             crate::ipc::config_set_autostart,
             crate::ipc::config_set_fullscreen,
             crate::ipc::config_set_privileged,
+            crate::ipc::config_set_toolbar_action,
             crate::ipc::config_set_clipboard_fallback,
             crate::ipc::safe_copy_status,
             crate::ipc::safe_copy_authorize,

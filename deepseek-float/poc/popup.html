@@ -57,6 +57,7 @@
         gap: 4px; /* 图标与文字的间距，与 popup.rs::button_px 的估算一致 */
       }
       /*button:hover { background: rgba(43, 92, 255, 0.10); color: #2b5cff; }*/
+      .bar > button[hidden] { display: none; }
       button:active { background: rgba(43, 92, 255, 0.20); }
       /* 复制 / ⋯ 是固定动作按钮，视觉与提示词按钮一致，但 ⋯ 只放图标 */
       button[data-preset="open-settings"] { padding: 0 8px; }
@@ -204,7 +205,9 @@
 
       // 由 Rust 侧 show_at_cursor 推入统一提示词列表（已排序：内置优先、再自定义）。
       // 渲染：前 INLINE_MAX 项 → 首行；其余 → 「⋮ 更多」浮层。
-      window.__dsfSetPrompts = (prompts) => {
+      window.__dsfSetPrompts = (prompts, preferences = {}) => {
+        document.querySelector('.bar > [data-preset="copy"]').hidden = preferences.toolbar_copy_visible === false;
+        document.querySelector('.bar > [data-preset="favorite-selection"]').hidden = preferences.toolbar_favorite_visible === false;
         const box = document.getElementById("prompts");
         const more = document.getElementById("more-box");
         box.innerHTML = "";
@@ -264,8 +267,8 @@
         status.title = text;
       }
       window.__dsfResetFired = (ticket) => { actionEpoch++; fired = false; selectionTicket = ticket == null ? null : String(ticket); favoriteStatus(''); };
-      window.__dsfPrepareSelection = (ticket, prompts) => {
-        window.__dsfSetPrompts(prompts);
+      window.__dsfPrepareSelection = (ticket, prompts, preferences) => {
+        window.__dsfSetPrompts(prompts, preferences);
         window.__dsfResetFired(ticket);
         window.__dsfHideMore();
         return tauri.core.invoke("popup_ready", { selectionTicket: String(ticket) }).catch((e) => {

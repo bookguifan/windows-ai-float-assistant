@@ -340,6 +340,31 @@ pub fn config_set_privileged(enable: bool) -> bool {
     .is_ok()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolbarAction {
+    Copy,
+    Favorite,
+}
+
+/// 仅保存一个动作的显示偏好，避免两个开关或球位置并发保存时丢失更新。
+#[tauri::command]
+pub fn config_set_toolbar_action(
+    window: tauri::WebviewWindow,
+    action: ToolbarAction,
+    visible: bool,
+) -> Result<bool, String> {
+    let url = window.url().map_err(|_| "设置窗口地址不可用")?;
+    if !crate::selection::local_document_page(window.label(), &url, "settings") {
+        return Err("只能从本地设置窗口修改工具条".into());
+    }
+    crate::config::try_update(|c| match action {
+        ToolbarAction::Copy => c.toolbar_copy_visible = visible,
+        ToolbarAction::Favorite => c.toolbar_favorite_visible = visible,
+    })?;
+    Ok(visible)
+}
+
 /// 保留旧命令兼容；首版公开构建拒绝开启，只允许持久化关闭。
 #[tauri::command]
 pub fn config_set_clipboard_fallback(enable: bool) -> Result<(), String> {

@@ -41,6 +41,10 @@ struct PortableSettings {
     #[serde(default)]
     privileged_capture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolbar_copy_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolbar_favorite_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     clipboard_fallback_enabled: Option<bool>,
     #[serde(default = "default_hotkey")]
     hotkey: Option<String>,
@@ -51,6 +55,8 @@ impl Default for PortableSettings {
         Self {
             hide_on_fullscreen: false,
             privileged_capture: false,
+            toolbar_copy_visible: None,
+            toolbar_favorite_visible: None,
             clipboard_fallback_enabled: None,
             hotkey: default_hotkey(),
         }
@@ -198,6 +204,8 @@ fn backup_data(snapshot: &DataSnapshot) -> Result<BackupData, String> {
     let settings = PortableSettings {
         hide_on_fullscreen: snapshot.config.hide_on_fullscreen,
         privileged_capture: snapshot.config.privileged_capture,
+        toolbar_copy_visible: Some(snapshot.config.toolbar_copy_visible),
+        toolbar_favorite_visible: Some(snapshot.config.toolbar_favorite_visible),
         clipboard_fallback_enabled: Some(crate::release_policy::automatic_copy_allowed(
             snapshot.config.clipboard_fallback_enabled,
         )),
@@ -229,7 +237,10 @@ fn counts(data: &BackupData) -> BackupCounts {
         custom_sites: data.sites.len(),
         favorites: data.favorites.len(),
         // Portable preferences; selected site is shown separately.
-        settings: 3 + usize::from(data.settings.clipboard_fallback_enabled.is_some()),
+        settings: 3
+            + usize::from(data.settings.clipboard_fallback_enabled.is_some())
+            + usize::from(data.settings.toolbar_copy_visible.is_some())
+            + usize::from(data.settings.toolbar_favorite_visible.is_some()),
     }
 }
 
@@ -272,6 +283,8 @@ fn decode_backup(bytes: &[u8]) -> Result<BackupFile, String> {
             &[
                 "hide_on_fullscreen",
                 "privileged_capture",
+                "toolbar_copy_visible",
+                "toolbar_favorite_visible",
                 "clipboard_fallback_enabled",
                 "hotkey",
             ],
@@ -645,6 +658,13 @@ fn plan_restore(local: &DataSnapshot, backup: &BackupData, mode: RestoreMode) ->
             config.custom_sites = backup.sites.clone();
             config.hide_on_fullscreen = backup.settings.hide_on_fullscreen;
             config.privileged_capture = backup.settings.privileged_capture;
+            // 老备份缺少这些偏好时保留本机选择；不将“缺字段”当作“显示”。
+            if let Some(visible) = backup.settings.toolbar_copy_visible {
+                config.toolbar_copy_visible = visible;
+            }
+            if let Some(visible) = backup.settings.toolbar_favorite_visible {
+                config.toolbar_favorite_visible = visible;
+            }
             if let Some(enabled) = backup.settings.clipboard_fallback_enabled {
                 config.clipboard_fallback_enabled = enabled;
             }
@@ -770,6 +790,22 @@ fn merge_plan(local: &DataSnapshot, backup: &BackupData) -> RestorePlan {
         "提权划词设置",
         &mut conflicts,
     );
+    for (local, imported, label) in [
+        (
+            config.toolbar_copy_visible,
+            backup.settings.toolbar_copy_visible,
+            "工具条复制按钮",
+        ),
+        (
+            config.toolbar_favorite_visible,
+            backup.settings.toolbar_favorite_visible,
+            "工具条收藏按钮",
+        ),
+    ] {
+        if imported.is_some_and(|visible| visible != local) {
+            conflicts.push(format!("{label}与本机设置不同，合并时保留本机选择"));
+        }
+    }
     if backup
         .settings
         .clipboard_fallback_enabled
@@ -1470,7 +1506,7 @@ mod tests {
             prompts: crate::prompts::defaults(),
             sites: vec![crate::panel_site::Site { label: "工作站点".into(), url: "https://work.example/chat".into() }],
             current_site: Some("https://work.example/chat".into()),
-            settings: PortableSettings { hide_on_fullscreen: true, privileged_capture: true, clipboard_fallback_enabled: Some(false), hotkey: Some("Ctrl+Alt+1".into()) },
+            settings: PortableSettings { hide_on_fullscreen: true, privileged_capture: true, clipboard_fallback_enabled: Some(false), hotkey: Some("Ctrl+Alt+1".into()), ..Default::default() },
             favorites: vec![crate::favorites::Favorite {
                 id: 42,
                 kind: crate::favorites::FavoriteKind::Answer,
@@ -1500,6 +1536,47 @@ mod tests {
             data,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn toolbar_preferences_backup_roundtrip_and_legacy_import_keep_local_choices() {
+        let mut local = sample_snapshot();
+        local.config = serde_json::from_value(serde_json::json!({
+            "toolbar_copy_visible":false, "toolbar_favorite_visible":true
+        }))
+        .unwrap();
+        let (bytes, _) = encode_backup(&local).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"]["settings"]["toolbar_copy_visible"], false);
+        assert_eq!(json["data"]["settings"]["toolbar_favorite_visible"], true);
+        let decoded = decode_backup(&bytes).unwrap();
+        let restored = plan_restore(&sample_snapshot(), &decoded.data, RestoreMode::Overwrite);
+        let restored = serde_json::to_value(restored.config).unwrap();
+        assert_eq!(restored["toolbar_copy_visible"], false);
+        assert_eq!(restored["toolbar_favorite_visible"], true);
+        let legacy = decode_backup(&serialize(sample_data())).unwrap();
+        for mode in [RestoreMode::Merge, RestoreMode::Overwrite] {
+            let restored = plan_restore(&local, &legacy.data, mode);
+            let restored = serde_json::to_value(restored.config).unwrap();
+            assert_eq!(restored["toolbar_copy_visible"], false);
+            assert_eq!(restored["toolbar_favorite_visible"], true);
+        }
+        let merged = plan_restore(
+            &local,
+            &decode_backup(&encode_backup(&sample_snapshot()).unwrap().0)
+                .unwrap()
+                .data,
+            RestoreMode::Merge,
+        );
+        assert_eq!(
+            serde_json::to_value(merged.config).unwrap()["toolbar_copy_visible"],
+            false
+        );
+        assert!(merged
+            .conflicts
+            .details
+            .iter()
+            .any(|detail| detail.contains("工具条")));
     }
 
     #[test]
@@ -1574,7 +1651,7 @@ mod tests {
                 json["data"]["settings"]["clipboard_fallback_enabled"],
                 false
             );
-            assert_eq!(stats.settings, 4);
+            assert_eq!(stats.settings, 6);
             json["data"]["settings"]["clipboard_fallback_enabled"] = serde_json::json!("true");
             assert!(decode_backup(&serde_json::to_vec(&json).unwrap()).is_err());
         }

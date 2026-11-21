@@ -278,6 +278,25 @@ function toolbarPage(){
  for(const script of dom.window.document.querySelectorAll('script'))dom.window.eval(script.textContent);
  return {w:dom.window,d:dom.window.document,calls,close:()=>dom.window.close()};
 }
+
+test('each selection applies independent copy and favorite visibility while retaining settings',async()=>{
+ const p=toolbarPage();try{
+  for(const copy of [false,true])for(const favorite of [false,true]){
+   await p.w.__dsfPrepareSelection('701',[],{toolbar_copy_visible:copy,toolbar_favorite_visible:favorite});
+   assert.equal(p.d.querySelector('[data-preset="copy"]').hidden,!copy);
+   assert.equal(p.d.querySelector('[data-preset="favorite-selection"]').hidden,!favorite);
+   assert.equal(p.d.querySelector('[data-preset="open-more"]').hidden,false);
+   p.d.querySelector('[data-preset="open-more"]').click();await tick();
+   p.w.__dsfShowMore();
+   p.d.querySelector('[data-preset="open-settings"]').click();await tick();
+   const action=p.calls.filter(c=>c.command==='popup_action').at(-1);
+   assert.equal(action.args.preset,'open-settings');assert.equal(action.args.selectionTicket,'701');
+  }
+  await p.w.__dsfPrepareSelection('702',[]);
+  assert.equal(p.d.querySelector('[data-preset="copy"]').hidden,false);
+  assert.equal(p.d.querySelector('[data-preset="favorite-selection"]').hidden,false);
+ }finally{p.close();}
+});
 test('selection favorite uses the installed ticket once and acknowledges persistence',async()=>{
  const p=toolbarPage();try{
   p.w.__dsfResetFired('fav-unsupported');
