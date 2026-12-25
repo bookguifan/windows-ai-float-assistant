@@ -1120,11 +1120,12 @@ pub fn ask(app: &AppHandle, text: String) {
             last.complete = false;
         }
     }
-    crate::inject::inject_and_send_async(panel, text.clone());
+    let request = crate::inject::inject_and_send_async(panel, text.clone());
     // 请求先取消旧任务；当前主线程同步合入骨架，注入回调在下一轮事件循环处理。
     show_async(
         app,
         CardView {
+            request: Some(request),
             title: String::new(),
             source: "追问结果".to_string(),
             quote: text.clone(),
@@ -1143,6 +1144,7 @@ pub fn ask(app: &AppHandle, text: String) {
         text,
         None,
         crate::readback::WatchOpts {
+            request,
             tag: "result-ask".to_string(),
             source: "追问结果".to_string(),
             // ★ `Update`：轮次已由上方骨架建立，本轮回读只负责往里填内容。
@@ -1158,10 +1160,12 @@ pub fn ask(app: &AppHandle, text: String) {
 pub fn new_session(app: &AppHandle) -> Result<(), String> {
     favorites_set_view(app, false, false)?;
     // 先作废旧任务；清空时禁止排队渲染旧取消卡。
-    crate::workflow::cancel_for_new_session(app);
-    let token = crate::workflow::current();
+    let token = crate::workflow::cancel_for_new_session(app);
     {
         let mut session = SESSION.lock().unwrap_or_else(|p| p.into_inner());
+        if !crate::workflow::active(token) {
+            return Err("当前已有新的提问，已取消清空会话".into());
+        }
         session.clear();
     }
     if let Some(window) = app.get_webview_window(RESULT_LABEL) {
@@ -1208,20 +1212,32 @@ fn send_status_payload(state: crate::workflow::SendStatus) -> (&'static str, Str
         Cancelled => ("cancelled", "已取消".into()),
     }
 }
+fn refresh_feedback(
+    session: &Session,
+    token: crate::workflow::Token,
+    state: &crate::workflow::SendStatus,
+) -> bool {
+    // 仅在面板回答的请求没有卡片。切换站点时仍需刷新刚被取消的旧轮。
+    session.turns.last().is_some_and(|turn| {
+        turn.request == token
+            || (turn.cancelled && *state == crate::workflow::SendStatus::Cancelled)
+    })
+}
+
 pub fn send_feedback(
     app: &AppHandle,
     token: crate::workflow::Token,
     state: crate::workflow::SendStatus,
 ) {
-    if matches!(
-        state,
-        crate::workflow::SendStatus::Failed(_) | crate::workflow::SendStatus::Uncertain(_)
-    ) {
-        let has_turn = SESSION
-            .lock()
-            .map(|s| s.turns.last().is_some_and(|t| t.request == token))
-            .unwrap_or(false);
-        if !has_turn {
+    let refresh = SESSION
+        .lock()
+        .map(|s| refresh_feedback(&s, token, &state))
+        .unwrap_or(false);
+    if !refresh {
+        if matches!(
+            state,
+            crate::workflow::SendStatus::Failed(_) | crate::workflow::SendStatus::Uncertain(_)
+        ) {
             if let Some(prompt) = crate::readback::retry_prompt(token) {
                 show_async(
                     app,
@@ -1235,9 +1251,9 @@ pub fn send_feedback(
                     },
                     None,
                 );
-                return;
             }
         }
+        return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
@@ -1256,7 +1272,7 @@ pub fn send_feedback(
 fn cancel_turns(session: &mut Session, token: crate::workflow::Token) -> bool {
     let mut changed = false;
     for turn in &mut session.turns {
-        if turn.request != token && !turn.complete && !turn.cancelled {
+        if turn.request.0 < token.0 && !turn.complete && !turn.cancelled {
             turn.streaming = false;
             turn.cancelled = true;
             changed = true;
@@ -1368,6 +1384,31 @@ mod tests {
             12,
         );
         assert_eq!(position, (-632, 598));
+    }
+
+    #[test]
+    fn panel_only_send_does_not_open_an_empty_or_unrelated_result() {
+        use crate::workflow::{SendStatus::Reading, Token};
+        let mut session = Session::default();
+        assert!(!refresh_feedback(&session, Token(2), &Reading));
+        session.turns.push(Turn {
+            request: Token(1),
+            ..Default::default()
+        });
+        assert!(!refresh_feedback(&session, Token(2), &Reading));
+        assert!(refresh_feedback(&session, Token(1), &Reading));
+    }
+
+    #[test]
+    fn delayed_cancellation_must_not_stop_a_newer_question() {
+        let mut session = Session::default();
+        session.turns.push(Turn {
+            request: crate::workflow::Token(3),
+            streaming: true,
+            ..Default::default()
+        });
+        assert!(!cancel_turns(&mut session, crate::workflow::Token(2)));
+        assert!(session.turns[0].streaming);
     }
 
     #[test]

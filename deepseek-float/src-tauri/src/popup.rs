@@ -1139,7 +1139,7 @@ fn send_prompt(
         let _ = panel.unminimize();
         crate::diag::log("send_prompt(结果卡): 面板此前最小化，已先 unminimize 以保注入成功");
     }
-    inject::inject_and_send_async(panel, prompt.clone());
+    let request = inject::inject_and_send_async(panel, prompt.clone());
     crate::diag::log(
         "send_prompt: **不弹面板**（交付方式=结果卡）；若日志随后出现「没找到输入框」，说明本轮尚未加载 DeepSeek，请先展开一次面板完成登录",
     );
@@ -1151,6 +1151,7 @@ fn send_prompt(
         prompt,
         anchor,
         crate::readback::WatchOpts {
+            request,
             tag: "popup".to_string(),
             source: format!("划词 · {label}"),
             title: format!("这里是我的{label}"),

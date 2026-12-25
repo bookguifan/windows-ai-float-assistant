@@ -42,18 +42,23 @@ pub fn active(token: Token) -> bool {
 
 /// 已执行的远端发送无法撤回；此处取消本地尚未执行的回调、重试和回读。
 pub fn cancel_all(app: &AppHandle) {
-    cancel(app, true);
+    replace_task(app, true, None);
 }
 
 /// 清空会话不渲染旧轮的“已取消”卡，避免它在空态之后迟到重绘。
-pub fn cancel_for_new_session(app: &AppHandle) {
-    cancel(app, false);
+pub fn cancel_for_new_session(app: &AppHandle) -> Token {
+    replace_task(app, false, None)
 }
 
-fn cancel(app: &AppHandle, notify: bool) {
-    let token = EPOCH.advance();
-    *SEND.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    crate::readback::cancel();
+fn replace_task(app: &AppHandle, notify: bool, initial: Option<SendStatus>) -> Token {
+    // 分配代次和替换发送状态必须在同一临界区完成，窗口回调放到锁外。
+    let token = {
+        let mut send = SEND.lock().unwrap_or_else(|p| p.into_inner());
+        let token = EPOCH.advance();
+        *send = initial.map(|state| (token, state));
+        crate::readback::cancel();
+        token
+    };
     crate::screenshot::invalidate(app);
     if notify {
         crate::result::cancel_pending(app, token);
@@ -63,13 +68,11 @@ fn cancel(app: &AppHandle, notify: bool) {
             let _ = window.eval(initialize_script(token));
         }
     }
+    token
 }
 
 pub fn begin(app: &AppHandle) -> Token {
-    cancel_all(app);
-    let token = current();
-    *SEND.lock().unwrap_or_else(|p| p.into_inner()) = Some((token, SendStatus::Sending));
-    token
+    replace_task(app, true, Some(SendStatus::Sending))
 }
 
 pub fn status(token: Token) -> SendStatus {
@@ -102,6 +105,38 @@ pub fn initialize_script(token: Token) -> String {
 pub fn guarded(token: Token, js: &str) -> String {
     format!("(function(){{if(window.__dsfloatRequest!=={}||window.__dsfloatNavigationPending)return 'no-api';return ({});}})()",token.0,js)
 }
+fn panel_origins(raw: &str) -> Vec<String> {
+    let Ok(url) = tauri::Url::parse(raw) else {
+        return Vec::new();
+    };
+    if !matches!(url.scheme(), "https" | "http") {
+        return Vec::new();
+    }
+    let origin = url.origin().ascii_serialization();
+    let alias = match origin.as_str() {
+        "https://kimi.com" => "https://www.kimi.com",
+        "https://www.kimi.com" => "https://kimi.com",
+        "https://qianwen.com" => "https://www.qianwen.com",
+        "https://www.qianwen.com" => "https://qianwen.com",
+        "https://chat.openai.com" => "https://chatgpt.com",
+        _ => return vec![origin],
+    };
+    vec![origin, alias.to_string()]
+}
+
+/// 在实际执行脚本的页面内再次核对目标，覆盖排队期间的导航和登录跳转。
+pub fn panel_guarded(token: Token, js: &str) -> String {
+    let origins = panel_origins(&crate::config::panel_url());
+    let allowed = serde_json::to_string(&origins).unwrap_or_else(|_| "[]".into());
+    guarded(
+        token,
+        &format!(
+            "(function(){{if(!{}.includes(location.origin)||location.pathname.split('/').some(p=>/^(login|log-in|signin|sign_in|sign-in)$/i.test(p)))return 'no-api';return ({});}})()",
+            allowed, js
+        ),
+    )
+}
+
 pub fn update(app: &AppHandle, token: Token, state: SendStatus) {
     {
         let mut guard = SEND.lock().unwrap_or_else(|p| p.into_inner());
@@ -151,6 +186,21 @@ pub fn claim_resume(token: Token) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panel_targets_only_include_explicit_origins_and_known_redirects() {
+        assert_eq!(
+            panel_origins("https://kimi.com/chat/1"),
+            ["https://kimi.com", "https://www.kimi.com"]
+        );
+        assert_eq!(
+            panel_origins("https://custom.example:8443/path?param=value"),
+            ["https://custom.example:8443"]
+        );
+        assert_eq!(panel_origins("http://kimi.com/"), ["http://kimi.com"]);
+        assert!(panel_origins("about:blank").is_empty());
+        assert!(panel_origins("bad url").is_empty());
+    }
+
     #[test]
     fn advancing_cancels_all_previous_callbacks() {
         let epoch = Epoch::new();

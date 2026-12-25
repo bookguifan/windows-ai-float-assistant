@@ -92,13 +92,13 @@
     return isVisibleWith(el, 12, 12);
   }
 
-  function isVisibleWith(el, minW, minH) {
+  function isVisibleWith(el, minW, minH, allowTransparent = false) {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
     if (r.width < minW || r.height < minH) return false;
     const st = window.getComputedStyle(el);
     if (!st) return false;
-    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    if (st.display === 'none' || st.visibility === 'hidden' || (!allowTransparent && st.opacity === '0')) return false;
     return true;
   }
 
@@ -236,7 +236,7 @@
       const root = input.closest('#search-input-box');
       if (root) return root;
     }
-    if (location.hostname === 'www.qianwen.com') {
+    if (location.hostname === 'www.qianwen.com' || location.hostname === 'qianwen.com') {
       const root = input.closest('[data-chat-input-shell]');
       if (root) return root;
     }
@@ -247,6 +247,13 @@
       if (el.querySelector('button, [role="button"]')) return el;
     }
     return input.parentElement || input;
+  }
+
+  // 只识别发送箭头形状。空输入框也会显示禁用的箭头，实际发送仍由 scoredSenders 排除禁用按钮。
+  function isDeepSeekSendArrow(b) {
+    return location.hostname === 'chat.deepseek.com' &&
+      b.matches('[role="button"].ds-button--primary.ds-button--circle') &&
+      !!b.querySelector('svg path[d*="V15.0417H7V3.95579"]');
   }
 
   // 候选发送按钮打分：label 命中权重最高；与输入框同一行 + 位于其右侧加分；禁用的一律不点。
@@ -260,16 +267,13 @@
     const SEL = 'button, [role="button"], [data-testid*="send" i], [class*="send" i], img.enter_icon';
     for (const b of root.querySelectorAll(SEL)) {
       if (b.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !isVisibleControl(b)) continue;
-      if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+      if (b.disabled || b.closest('[hidden],[disabled],[aria-disabled="true"]')) continue;
       const label = [b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ');
       const identity = label + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.className || '');
-      // DeepSeek 2026-10 实测：无 aria-label 的圆形主按钮，图标为向上发送箭头。
-      // 域名、按钮样式、角色和箭头路径必须同时命中；不能退回纯位置猜测。
-      const deepseekSend = location.hostname === 'chat.deepseek.com' &&
-        b.matches('[role="button"].ds-button--primary.ds-button--circle') &&
-        Array.from(b.querySelectorAll('svg path')).some(p => (p.getAttribute('d') || '').includes('V15.0417H7V3.95579'));
+      const deepseekSend = isDeepSeekSendArrow(b);
       const glmSend = location.hostname === 'chatglm.cn' && b.matches('#search-input-box .enter-icon-container > img.enter_icon') && !b.closest('.disabled, .is-disabled');
-      if ((!SEND_WORDS.test(identity) && !deepseekSend && !glmSend) || /(upload|attach|stop|上传|附件|停止)/i.test(label)) continue;
+      if ((!SEND_WORDS.test(identity) && !deepseekSend && !glmSend) ||
+          /(upload|attach|stop|resend|re-send|regenerate|上传|附件|停止|重新发送|再次发送|重发|重新生成)/i.test(identity)) continue;
       const r = b.getBoundingClientRect();
       let score = 0;
       if (SEND_WORDS.test(identity) || deepseekSend || glmSend) score += 5;
@@ -630,7 +634,12 @@
         const el = cur.el;
         if (el !== document.body && el !== document.documentElement) {
           const bl = blocksOf(el);
-          if (bl.childCount >= 2 && bl.textLen >= minTextLen) {
+          // 短问短答可能总共只有几个字。仅在有明确问答结构时放宽长度门槛。
+          const shortPair = bl.textLen < minTextLen && bl.withText >= 2 &&
+            typeof location !== 'undefined' && location.hostname === 'chat.deepseek.com' &&
+            el.querySelector(':scope > * > .ds-message .ds-assistant-message-main-content') &&
+            el.querySelectorAll(':scope > * > .ds-message').length >= 2;
+          if (bl.childCount >= 2 && (bl.textLen >= minTextLen || shortPair)) {
             lists.push({ el: el, bl: bl });
           }
         }
@@ -832,6 +841,13 @@
       lists = lists.filter(function (l) {
         return tailHasEcho(l.el, need);
       });
+      // 首遍可能只找到很长的历史侧栏。过滤掉它后仍要检查输入框旁的短会话。
+      if (!lists.length && res.scanPass === 1) {
+        const nearby = scanLists(composerSeeds(), CONV_MIN_TEXTLEN_RELAXED, 200);
+        res.candBefore += nearby.length;
+        lists = nearby.filter(l => tailHasEcho(l.el, need));
+        if (lists.length) res.scanPass = 2;
+      }
     }
     res.echoCand = lists.length;
 
@@ -1147,6 +1163,12 @@
         }
       }
       if (!dom) break;
+      // 联网回答的正文和来源行也像一组消息。若同层已有本轮提问，保留整条回答及其完成操作行。
+      if (need && typeof location !== 'undefined' && location.hostname === 'chat.deepseek.com' && isMsgListLike(pickEl, pickBl) &&
+          dom.querySelector('.ds-assistant-message-main-content') &&
+          Array.from(ks).slice(-CONV_SNAP_SCAN).some(k => k !== dom && compactText(readableText(k)) === need)) {
+        break;
+      }
       const db = blocksOf(dom);
       // ★ 出口一判定（方案A 核心）：**无论 dom 来自原判据① 还是兜底②**，只要它本身是
       //   「真消息列表」形态即视为已到达终点。
@@ -1354,28 +1376,22 @@
   //   ③ **兜底**：容器内没探到才退化到全文档扫描（**同样不设上限**）—— 因「停止生成」控件是
   //      替换 composer 的发送按钮，可能落在会话容器**之外**；该兜底保证「不因收敛作用域而漏判」。
   //   全程**纯观测**：只 `querySelectorAll` + 读属性/文本/可见性，不点击、不改动、不派发事件。
-  const CONV_STOP_WORDS = /(stop|abort|停止|中止|终止)/i;
+  const CONV_STOP_WORDS = /^(?:(?:stop|abort)(?:\s+(?:generating(?: (?:a )?response)?|generation|response|responding|output|streaming))?|(?:停止|中止|终止)(?:生成)?(?:回答|回复|输出|思考|检索|搜索)?)(?:\s*[（(].*?[）)])?$/i;
   function scanStopControl(root) {
-    const cands = root.querySelectorAll('button, [role="button"], [aria-label], [title]');
+    const cands = root.querySelectorAll('button, [role="button"], [aria-label], [title], [data-testid="stop-button"]');
     for (let i = 0; i < cands.length; i++) {
       const el = cands[i];
-      const label = norm(
-        [
-          el.getAttribute && el.getAttribute('aria-label'),
-          el.getAttribute && el.getAttribute('title'),
-          el.textContent,
-        ]
-          .filter(Boolean)
-          .join(' ')
-      );
-      if (!label || !CONV_STOP_WORDS.test(label)) continue;
-      if (isVisibleControl(el)) return true;
+      const labels = [el.getAttribute('aria-label'), el.getAttribute('title'), el.textContent];
+      if (el.getAttribute('data-testid') !== 'stop-button' &&
+          !labels.some(label => label && CONV_STOP_WORDS.test(norm(label)))) continue;
+      if (el.closest('pre,code,.ds-markdown,aside,nav,[hidden],[aria-hidden="true"]')) continue;
+      if (isVisibleControl(el) && visibleWithin(el, document.body)) return true;
     }
     return false;
   }
   function pageStreaming(scope) {
     // ① 容器内（有界、廉价）；② 容器外兜底（composer 的「停止生成」按钮可能在容器之外）。
-    if (scope && scope.querySelectorAll && scanStopControl(scope)) return true;
+    if (scope && scope !== document.body && scope !== document && scope.querySelectorAll && scanStopControl(scope)) return true;
     return scanStopControl(document);
   }
 
@@ -1394,15 +1410,22 @@
   function blockDone(blockEl) {
     if (!blockEl || !blockEl.querySelectorAll) return false;
     const cands = blockEl.querySelectorAll('button,[role="button"],[aria-label],[title]');
-    // DeepSeek 实测完成操作行：复制和重新生成图标均无文字/aria-label。
-    // 限定域名、真实回答元素和两个独立图标；单有正文或单个复制图标不算完成。
-    if (typeof location !== 'undefined' && location.hostname === 'chat.deepseek.com' && blockEl.querySelector('.ds-assistant-message-main-content')) {
-      const paths = Array.from(blockEl.querySelectorAll('[role="button"].ds-button'))
-        .filter(isVisibleControl).flatMap(el => Array.from(el.querySelectorAll('svg path')).map(p => p.getAttribute('d') || ''));
-      if (paths.some(d => d.startsWith('M6.14929 4.02032')) && paths.some(d => d.startsWith('M7.92136 0.349152'))) return true;
+    // DeepSeek 的操作行可在悬停前透明。仅对有布局且同时存在的两个独立回答操作放宽透明度判断。
+    const deepSeek = typeof location !== 'undefined' && location.hostname === 'chat.deepseek.com';
+    if (deepSeek && blockEl.querySelector('.ds-assistant-message-main-content')) {
+      let copy = null, redo = null;
+      for (const el of blockEl.querySelectorAll('[role="button"].ds-button,button.ds-button')) {
+        if (el.closest('[hidden],[aria-hidden="true"],[disabled],[aria-disabled="true"],pre,code,.ds-markdown,[class*="ds-think"]')) continue;
+        if (!isVisibleWith(el, 12, 12, true)) continue;
+        if (el.querySelector('svg path[d^="M6.14929 4.02032"]')) copy = el;
+        if (el.querySelector('svg path[d^="M7.92136 0.349152"]')) redo = el;
+        if (copy && redo && copy !== redo) return true;
+      }
     }
     for (let i = 0; i < cands.length && i < 50; i++) {
       const el = cands[i];
+      // 代码块的“复制”以及思考区的控件在生成中就会出现。
+      if (deepSeek && el.closest('pre,code,.ds-markdown,[class*="ds-think"],[hidden],[aria-hidden="true"],[disabled],[aria-disabled="true"]')) continue;
       const label = norm(
         [
           el.getAttribute && el.getAttribute('aria-label'),
@@ -1786,7 +1809,7 @@
       if (!p.ans && !p.think) continue;
       const roleNode = kids[i].querySelector('[data-message-author-role]');
       const semantic = kids[i].getAttribute('data-message-author-role') || (roleNode && roleNode.getAttribute('data-message-author-role')) || '';
-      acc.push(Object.assign({}, p, {messageId: messageId(kids[i]), semantic: semantic}));
+      acc.push(Object.assign({}, p, {messageId: messageId(kids[i]), semantic: semantic, node: kids[i]}));
     }
     return acc.length > CONV_SNAP_TAIL ? acc.slice(acc.length - CONV_SNAP_TAIL) : acc;
   }
@@ -1833,34 +1856,10 @@
     }
     return false;
   }
-  // ★ P1 修复（2026-09-25 审计）：class 无关的答案渲染判据 —— 兜底 `done`。
-  //
-  // `hasAnswerElement` 硬依赖 `ds-markdown` class（站点改版改名即失效 ⇒ 所有回读降级超时）。
-  // 此处增加**结构级**判据：末块存在「可见、非思考、非控件」的可读文本元素 ⇒ 答案已渲染，
-  // 不依赖任何具体 class。与 `hasAns` 取 OR 作为 `done`（Rust 侧 `decide_done` 仍以 done 为
-  // 必要条件，并由 streaming/quiet/stable 否决器兜底，故「提前为真」不会误终）。
-  function hasRenderedAnswer(blockEl) {
-    if (!blockEl || !blockEl.querySelectorAll) return false;
-    const els = blockEl.querySelectorAll('div, p, span, li, pre, code');
-    for (let i = 0; i < els.length; i++) {
-      const el = els[i];
-      if (el.closest && el.closest('[class*="ds-think"]')) continue; // 思考正文不算
-      if (el.closest && el.closest('button, svg, [role="button"]')) continue; // 操作行控件不算
-      const t = (el.textContent || '').trim();
-      if (t.length > 1) return true;
-    }
-    return false;
-  }
   // P1/P2 性能：下方 splitBlock() 对稳定块做记忆化；此为纯计算实现（接收已算好的 full）。
   function splitBlockRaw(blockEl, full) {
-    // ★ A（2026-09-20 改）：`done` 以「答案元素已渲染」为准，**不依赖操作行按钮**。
-    //   曾用 `hasAns && blockDone(blockEl)` —— 但带联网搜索的长回答页底操作行按钮 hover 才显示
-    //   或语义不同，`blockDone` 恒 false ⇒ done 永远 false ⇒ Rust 卡满超时降级交付（真机 #108）。
-    //   思考占位块（hasAns=false）原本就由 B 闸门以 `pending=true` 否决，**不需要按钮配合**；
-    //   答案渲染中则由 `streaming=true` + 文本继续增长天然不判终。故按钮探测已无必要。
+    // 正文渲染只用于区分回答与思考，联网检索中途也可能已有部分正文。
     const hasAns = hasAnswerElement(blockEl);
-    // ★ P1 修复（2026-09-25 审计）：class 无关的答案渲染判据兜底 `done`（见 hasRenderedAnswer）。
-    const hasRendered = hasRenderedAnswer(blockEl);
     const done = blockDone(blockEl);
     // ★ B：无答案元素 + 形态像思考/助手块 ⇒ 此刻**只有思考过程**、回答还未渲染 →
     //   `pending` 硬否决，绝不当答案交付（Rust 据此继续等真答案）。
@@ -1944,6 +1943,11 @@
     const prev = SPLIT_CACHE.get(blockEl);
     if (prev && prev.fp === fp && prev.structure === structure) {
       SPLIT_CACHE_HITS++;
+      // 外部样式和布局变化不会改变 outerHTML。保留正文缓存，重新检查完成操作行。
+      if (!prev.res.pending && typeof location !== 'undefined' && location.hostname === 'chat.deepseek.com') {
+        const done = blockDone(blockEl);
+        if (done !== prev.res.done) prev.res = Object.assign({}, prev.res, {done});
+      }
       return prev.res;
     }
     SPLIT_CACHE_MISSES++;
@@ -2066,7 +2070,7 @@
   let SEND_CONTEXT = null;
   function prepareSend(prompt, refresh) {
     const request = window.__dsfloatRequest || 0;
-    if (!refresh && SEND_CONTEXT && SEND_CONTEXT.request === request) return true;
+    if (!refresh && SEND_CONTEXT && SEND_CONTEXT.request === request && SEND_CONTEXT.prompt === prompt) return true;
     SEND_CONTEXT = null;
     const before = snapshotConversation('', false);
     // 短历史也要保留有明确角色的基线，防止复用消息槽时读取到旧答案。
@@ -2077,38 +2081,53 @@
       before.messageIds = nodes.map(el => messageId(el));
       before.roles = nodes.map(el => el.getAttribute('data-message-author-role'));
     }
+    const baseline = before.texts || [];
     SEND_CONTEXT = {request: request, prompt: prompt, submitted: false,
-      baseline: before.texts || [], ids: before.messageIds || [], roles: before.roles || [], bound: null};
+      baseline, baselinePlain: baseline.map(html => compactText(htmlPlain(html))),
+      ids: before.messageIds || [], roles: before.roles || [], bound: null};
     return true;
   }
   function restrictToRequest(parts, prompt) {
     const ctx = SEND_CONTEXT;
-    if (!ctx || ctx.request !== (window.__dsfloatRequest || 0) || ctx.prompt !== prompt) return parts;
+    if (!ctx) return parts; // 发送前基线和独立页面检查
+    if (ctx.request !== (window.__dsfloatRequest || 0) || ctx.prompt !== prompt) return [];
     const need = compactText(prompt);
     const plain = p => compactText(htmlPlain(p.ans));
     const question = p => p.semantic !== 'assistant' && !p.asst && plain(p) === need;
     let index = parts.findIndex(p => p.messageId === ctx.bound && question(p));
     // 已确认过的本轮被 React 重建：只接受相同前序消息和本轮位置，不能仅凭问题相同回退。
     if (ctx.bound && index < 0 && ctx.boundPrefix) {
-      const i = ctx.boundPrefix.length;
-      if (parts[i] && question(parts[i]) && parts.slice(0,i).every((p,j) => plain(p) === ctx.boundPrefix[j])) {
+      // 满尾窗中，新增回答会挤掉最早一块。重建后必须仍匹配全部可见前文。
+      const prefix = ctx.boundPrefix;
+      const shifted = prefix.length === CONV_SNAP_TAIL - 1 && parts.length === CONV_SNAP_TAIL;
+      for (let i = prefix.length; i >= prefix.length - (shifted ? 1 : 0); i--) {
+        if (!parts[i] || !question(parts[i]) ||
+            !parts.slice(0,i).every((p,j) => plain(p) === prefix[prefix.length - i + j])) continue;
         ctx.bound = parts[i].messageId;
         index = i;
+        break;
       }
       if (index < 0) return [];
     }
     if (!ctx.bound) {
-      const current = parts.map(p => p.ans.slice(0, CONV_SNAP_BLOCK));
-      if (JSON.stringify(current) === JSON.stringify(ctx.baseline)) return [];
-      const baselineCount = ctx.baseline.filter((html,i) => ctx.roles[i] !== 'assistant' && compactText(htmlPlain(html)) === need).length;
-      const currentCount = parts.filter(question).length;
       const oldTail = parts.findIndex(p => p.messageId === ctx.ids[ctx.ids.length - 1]);
+      const unchanged = parts.length === ctx.baseline.length &&
+        parts.every((p,i) => p.ans.slice(0, CONV_SNAP_BLOCK) === ctx.baseline[i]);
+      if (unchanged) {
+        // 重复问答可能使满窗前后正文完全相同。仅接受保留了连续旧尾、其后全是新节点的滑动。
+        if (parts.length !== CONV_SNAP_TAIL || oldTail < 0 || oldTail === parts.length - 1) return [];
+        const shift = parts.length - 1 - oldTail;
+        if (!parts.every((p,i) => i <= oldTail ? p.messageId === ctx.ids[i + shift] : !ctx.ids.includes(p.messageId))) return [];
+      }
+      const baselineCount = ctx.baselinePlain.filter((text,i) => ctx.roles[i] !== 'assistant' && text === need).length;
+      const currentCount = parts.filter(question).length;
       for (let i = parts.length - 1; i >= 0; i--) {
         const p = parts[i];
-        const fresh = ctx.ids.length === 0 || currentCount > baselineCount || (oldTail >= 0 && i > oldTail);
+        const appended = oldTail >= 0 && i > oldTail && !ctx.ids.includes(p.messageId);
+        const fresh = ctx.ids.length === 0 || currentCount > baselineCount || appended;
         if (question(p) && fresh) {
           ctx.bound = p.messageId;
-          ctx.appendedQuestion = oldTail >= 0 && i > oldTail;
+          ctx.appendedQuestion = appended;
           ctx.boundPrefix = parts.slice(0,i).map(plain);
           index = i;
           break;
@@ -2116,7 +2135,17 @@
       }
     }
     if (index < 0) return [];
-    return parts.slice(index).filter((p,j) => {
+    // 另一轮手动提问可能先于下一次轮询出现，不能沿用它的正文或完成按钮。
+    let end = index + 1;
+    let sawAnswer = false;
+    for (; end < parts.length; end++) {
+      const p = parts[end];
+      if (p.semantic === 'user') break;
+      if (p.asst || p.semantic === 'assistant') sawAnswer = true;
+      else if (sawAnswer && location.hostname === 'chat.deepseek.com' &&
+               p.node?.querySelector(':scope > .ds-message') && plain(p)) break;
+    }
+    return parts.slice(index, end).filter((p,j) => {
       if (j === 0) return true;
       // 回答身份按本轮相对位置保留，DOM 节点重建不改变它。
       // 原会话尾部之后新增的提问及全新回答节点可返回相同答案；旧槽位复用仍需
@@ -2124,90 +2153,128 @@
       if (!ctx.answerSlots) ctx.answerSlots = new Set();
       if (ctx.answerSlots.has(j)) return true;
       const text = compactText(htmlPlain(p.ans.slice(0, CONV_SNAP_BLOCK)));
-      const stale = ctx.baseline.some((html,k) => ctx.roles[k] !== 'user' && compactText(htmlPlain(html)) === text);
+      const stale = ctx.baselinePlain.some((previous,k) => ctx.roles[k] !== 'user' && previous === text);
       const appendedAnswer = ctx.appendedQuestion && p.semantic === 'assistant' && !ctx.ids.includes(p.messageId);
       if (stale && !appendedAnswer) return false;
-      ctx.answerSlots.add(j);
+      // 空占位和思考过程不证明旧消息槽已经换成了本轮回答。
+      if (text && text !== need && !p.pending) ctx.answerSlots.add(j);
       return true;
     });
   }
   function sendEvidence(prompt) {
-    if (!SEND_CONTEXT || SEND_CONTEXT.request !== (window.__dsfloatRequest || 0)) return 'unknown';
+    if (!SEND_CONTEXT || SEND_CONTEXT.prompt !== prompt ||
+        SEND_CONTEXT.request !== (window.__dsfloatRequest || 0)) return 'unknown';
     const snap = snapshotConversation(prompt, false);
     return SEND_CONTEXT.bound && snap.ok && snap.texts.length ? 'sent' : 'unknown';
+  }
+  function hasAnswerAction(root, selector, excluded) {
+    return Array.from(root.querySelectorAll(selector)).some(el =>
+      !el.closest(excluded) && !el.closest('[hidden],[disabled],[aria-disabled="true"]') &&
+      visibleWithin(el, root) && (el.matches('svg') || isVisibleControl(el)));
+  }
+  // 从末尾取有效消息，空占位不占名额，避免每次轮询都序列化整段历史。
+  function recentMessages(selector, read) {
+    const nodes = document.querySelectorAll(selector);
+    const parts = [];
+    for (let i = nodes.length - 1; i >= 0 && parts.length < CONV_SNAP_TAIL; i--) {
+      const part = read(nodes[i]);
+      if (part) parts.push(part);
+    }
+    return parts.reverse();
   }
   // 真实站点的语义消息边界优先；已知站点结构变化时拒绝全页猜测。
   function siteConversation() {
     if (location.hostname === 'chatglm.cn') {
       const parts = [];
-      for (const item of document.querySelectorAll('.conversation-item')) {
+      const items = document.querySelectorAll('.conversation-item');
+      for (let i = items.length - 1; i >= 0 && parts.length < CONV_SNAP_TAIL; i--) {
+        const item = items[i];
         const question = item.querySelector('.question .question-txt');
         const answer = item.querySelector('.answer');
-        if (question) parts.push(Object.assign({}, splitBlock(question), {messageId: messageId(question), semantic: 'user', asst: false, done: false}));
         const body = answer && Array.from(answer.querySelectorAll('.answer-content-wrap')).find(el => !el.closest('.thinking-content'));
-        if (!body) continue;
-        const copy = answer.querySelector('.shim.copy.canuse');
-        const redo = answer.querySelector('.shim.regenerate.canuse');
-        parts.push(Object.assign({}, splitBlock(body), {messageId: messageId(answer), semantic: 'assistant', asst: true,
-          done: !!copy && !!redo && isVisibleControl(copy) && isVisibleControl(redo)}));
+        if (body) {
+          const action = selector => hasAnswerAction(answer, selector, '.thinking-content');
+          parts.push(Object.assign({}, splitBlock(body), {messageId: messageId(answer), semantic: 'assistant', asst: true,
+            done: action('.shim.copy.canuse') && action('.shim.regenerate.canuse')}));
+        }
+        if (question && parts.length < CONV_SNAP_TAIL) {
+          parts.push(Object.assign({}, splitBlock(question), {messageId: messageId(question), semantic: 'user', asst: false, done: false}));
+        }
       }
-      return parts.slice(-CONV_SNAP_TAIL);
+      return parts.reverse();
     }
     if (location.hostname === 'www.kimi.com' || location.hostname === 'kimi.com') {
-      return Array.from(document.querySelectorAll('.segment-user, .segment-assistant')).map(node => {
+      return recentMessages('.segment-user, .segment-assistant', node => {
         const user = node.classList.contains('segment-user');
-        const body = user ? node.querySelector('.user-content__text') : Array.from(node.querySelectorAll('.markdown-container'))
-          .find(el => !el.closest('.toolcall-flow') && !el.classList.contains('toolcall-content-text'));
-        if (!body) return null;
-        const copy = node.querySelector('.segment-assistant-actions svg[name="Copy"]');
-        const redo = node.querySelector('.segment-assistant-actions svg[name="Refresh"]');
-        return Object.assign({}, splitBlock(body), {messageId: messageId(node), semantic: user ? 'user' : 'assistant',
-          asst: !user, done: !user && !!copy && !!redo});
-      }).filter(Boolean).slice(-CONV_SNAP_TAIL);
+        const tools = '.toolcall-flow,.toolcall-content-text';
+        const bodies = user ? [node.querySelector('.user-content__text')] : Array.from(node.querySelectorAll('.markdown-container'))
+          .filter(el => !el.closest(tools) && !el.parentElement.closest('.markdown-container'));
+        if (!bodies[0]) return null;
+        const fragments = bodies.map(splitBlock);
+        const action = name => hasAnswerAction(node, '.segment-assistant-actions svg[name="'+name+'"]', tools);
+        return {messageId: messageId(node), semantic: user ? 'user' : 'assistant', asst: !user,
+          ans: fragments.map(p => p.ans).join('\n'), think: fragments.map(p => p.think).filter(Boolean).join('\n'),
+          pending: fragments.some(p => p.pending), done: !user && action('Copy') && action('Refresh')};
+      });
     }
-    if (location.hostname === 'www.qianwen.com') {
-      return Array.from(document.querySelectorAll('[data-chat-question-wrap], [data-chat-answers-wrap]'))
-        .map(node => {
-          const user = node.hasAttribute('data-chat-question-wrap');
-          const body = node.querySelector(user ? '.question-text-card' : '.answer-common-card .qk-markdown');
-          if (!body) return null;
-          return Object.assign({}, splitBlock(body), {messageId: messageId(node), semantic: user ? 'user' : 'assistant',
-            asst: !user, done: !user && body.classList.contains('qk-markdown-complete')});
-        }).filter(Boolean).slice(-CONV_SNAP_TAIL);
+    if (location.hostname === 'www.qianwen.com' || location.hostname === 'qianwen.com') {
+      return recentMessages('[data-chat-question-wrap], [data-chat-answers-wrap]', node => {
+        const user = node.hasAttribute('data-chat-question-wrap');
+        const body = node.querySelector(user ? '.question-text-card' : '.answer-common-card .qk-markdown');
+        if (!body) return null;
+        return Object.assign({}, splitBlock(body), {messageId: messageId(node), semantic: user ? 'user' : 'assistant',
+          asst: !user, done: !user && body.classList.contains('qk-markdown-complete')});
+      });
     }
     if (location.hostname === 'chatgpt.com') {
-      return Array.from(document.querySelectorAll('[data-user-message-bubble], [data-dil-message-id]'))
-        .filter(node => !node.parentElement?.closest('[data-dil-message-id]'))
-        .map(node => {
-          const user = node.hasAttribute('data-user-message-bubble');
-          const part = splitBlock(node);
-          const complete = node.closest('[data-talvt-turn-state="complete"]');
-          // 模型结束不等于前端渲染结束：隐藏 WebView 的逐字呈现可能仍停在标题。
-          // CodeMirror 的 gap 也表示代码行未完整挂入 DOM，不能把可见片段交付为完成。
-          const rendering = node.hasAttribute('data-d-streaming-reveal') ||
-            !!node.querySelector('[data-d-streaming-reveal], [data-code-block] .cm-gap');
-          return Object.assign({}, part, {messageId: messageId(node), semantic: user ? 'user' : 'assistant',
-            asst: !user, done: !user && !!complete && !rendering});
-        }).slice(-CONV_SNAP_TAIL);
+      const parts = [];
+      let previousTurn = null;
+      const nodes = document.querySelectorAll('[data-user-message-bubble], [data-dil-message-id]');
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        if (node.parentElement?.closest('[data-dil-message-id],[data-user-message-bubble]')) continue;
+        const bubble = node.matches('[data-user-message-bubble]') ? node : node.querySelector('[data-user-message-bubble]');
+        const turn = bubble ? null : node.closest('[data-talvt-turn-state]');
+        const sameTurn = turn && turn === previousTurn;
+        if (!sameTurn && parts.length >= CONV_SNAP_TAIL) break;
+        const part = splitBlock(bubble || node);
+        // 模型结束不等于前端渲染结束。CodeMirror 的 gap 表示代码行尚未完整挂入 DOM。
+        const rendering = node.hasAttribute('data-d-streaming-reveal') ||
+          !!node.querySelector('[data-d-streaming-reveal], [data-code-block] .cm-gap');
+        const done = turn?.getAttribute('data-talvt-turn-state') === 'complete' && !rendering;
+        // Rust 按问题之后的回答块取正文，同一轮的分段必须在此合并。
+        if (sameTurn) {
+          const last = parts[parts.length - 1];
+          // 倒序收集时仍以首段为身份，回答顺序与页面一致。
+          last.messageId = messageId(node);
+          last.ans = part.ans + '\n' + last.ans;
+          last.think = [part.think, last.think].filter(Boolean).join('\n');
+          last.pending ||= part.pending;
+          last.done &&= done;
+        } else {
+          parts.push(Object.assign({}, part, {messageId: messageId(node), semantic: bubble ? 'user' : 'assistant',
+            asst: !bubble, done}));
+        }
+        previousTurn = turn;
+      }
+      return parts.reverse();
     }
     if (location.hostname !== 'gemini.google.com') return null;
-    const parts = [];
-    for (const node of document.querySelectorAll('user-query, model-response')) {
+    return recentMessages('user-query, model-response', node => {
       const user = node.tagName === 'USER-QUERY';
       const body = user ? node.querySelector('.query-text') || node.querySelector('.query-text-line') : node.querySelector('message-content');
-      if (!body) continue;
-      const part = splitBlock(body);
+      if (!body) return null;
+      const part = Object.assign({}, splitBlock(body));
       if (user) {
         const text = Array.from(node.querySelectorAll('.query-text-line')).map(n => n.textContent).join('\n') || body.textContent;
         const escaped = document.createElement('div'); escaped.textContent = text;
         part.ans = escaped.innerHTML;
       }
-      const copy = node.querySelector('button[aria-label="复制"],button[aria-label="Copy"]');
-      const redo = node.querySelector('button[aria-label="重做"],button[aria-label="Redo"]');
-      parts.push(Object.assign({}, part, {messageId: messageId(node), semantic: user ? 'user' : 'assistant',
-        asst: !user, done: !user && !!copy && !!redo && isVisibleControl(copy) && isVisibleControl(redo)}));
-    }
-    return parts.slice(-CONV_SNAP_TAIL);
+      const action = selector => hasAnswerAction(node, selector, 'message-content');
+      return Object.assign({}, part, {messageId: messageId(node), semantic: user ? 'user' : 'assistant',
+        asst: !user, done: !user && action('button[aria-label="复制"],button[aria-label="Copy"]') &&
+          action('button[aria-label="重做"],button[aria-label="Redo"]')});
+    });
   }
   function siteSnapshot(parts, prompt) {
     parts = restrictToRequest(parts, prompt);
@@ -2220,6 +2287,54 @@
       texts: parts.map(p => p.ans.slice(0,CONV_SNAP_BLOCK)), thinking: parts.map(p => p.think.slice(0,CONV_SNAP_BLOCK)),
       roles: parts.map(p => p.semantic)};
   }
+  // 未识别出操作图标时，要求正文、独立操作行和输入区发送箭头同时稳定存在。
+  function deepSeekActionsReady(block) {
+    const row = block.querySelector(':scope > .ds-message + .ds-flex');
+    if (!row || row.closest('[hidden],[aria-hidden="true"]') || !isVisibleWith(row, 12, 12, true)) return false;
+    const body = row.previousElementSibling.querySelector('.ds-markdown.ds-assistant-message-main-content');
+    if (!body || body.closest('[class*="ds-think"],[data-testid="reasoning"]') || !readableText(body)) return false;
+    // 实机操作行有 7 个按钮，但没有内嵌 SVG。未知图标至少要求 3 个独立按钮。
+    let count = 0, icons = 0;
+    for (const action of row.querySelectorAll('button,[role="button"]')) {
+      if (action.closest('[hidden],[aria-hidden="true"],[disabled],[aria-disabled="true"]') ||
+          action.querySelector('button,[role="button"]') ||
+          !isVisibleWith(action, 12, 12, true)) continue;
+      if (action.querySelector('svg')) icons++;
+      if (++count >= 3) break;
+    }
+    if (count < 3 && icons < 2) return false;
+    const input = findInput();
+    if (!input) return false;
+    const root = composerRootOf(input);
+    return Array.from(root.querySelectorAll('[role="button"]')).some(b =>
+      isDeepSeekSendArrow(b) && isVisibleControl(b) && !b.closest('[hidden],[aria-hidden="true"]'));
+  }
+
+  function deepSeekBusy(block) {
+    if (block.getAttribute('aria-busy') === 'true') return true;
+    for (const el of block.querySelectorAll('[aria-busy="true"],[role="progressbar"],.ds-loading,[role="status"]')) {
+      if (el.matches('[role="status"]:not([aria-busy="true"]):not(.ds-loading)') &&
+          !/正在(?:搜索|检索|思考)|(?:搜索|检索|思考)中|searching|thinking/i.test(el.textContent)) continue;
+      if (visibleWithin(el, block)) return true;
+    }
+    return false;
+  }
+
+  function deepSeekDone(last, prompt, streaming) {
+    const ctx = SEND_CONTEXT;
+    const prev = ctx && ctx.completionCandidate;
+    if (ctx) ctx.completionCandidate = null;
+    if (!last || last.pending || streaming || deepSeekBusy(last.node)) return false;
+    if (last.done) return true;
+    if (!ctx || !ctx.bound || ctx.prompt !== prompt || ctx.request !== (window.__dsfloatRequest || 0) ||
+        !last.asst || !last.ans || !deepSeekActionsReady(last.node)) return false;
+    // 只在当前请求内累计时间。正文、消息或页面状态变化后重新计时，绝不单靠静默判终。
+    const now = performance.now();
+    const since = prev && prev.id === last.messageId && prev.ans === last.ans ? prev.since : now;
+    ctx.completionCandidate = {id: last.messageId, ans: last.ans, since};
+    return now - since >= 5000;
+  }
+
   function snapshotConversation(prompt, wantDump) {
     try {
       // ★ 结构性硬过滤的锚：我方刚发出的提示词（紧凑归一）。空则退化为「不过滤」（兼容旧调用）。
@@ -2339,9 +2454,11 @@
       });
       // ★ 「已写完」正向信号：末块（最新一条消息）是否已渲染操作行 = 整条消息已完整流式结束。
       //   只在末块真为「回答块」时算数 —— 若末块仍是思考（pending）则 done 恒为 false。
-      const done = parts.length
-        ? !parts[parts.length - 1].pending && !!parts[parts.length - 1].done
-        : false;
+      const last = parts[parts.length - 1];
+      const streaming = pageStreaming(loc.el);
+      const done = location.hostname === 'chat.deepseek.com'
+        ? deepSeekDone(last, prompt, streaming)
+        : !!last && !last.pending && !!last.done;
       return {
         url: location.href,
         ok: true,
@@ -2375,7 +2492,7 @@
         dump: wantDump ? structDump(loc.el) : '',
         // ★ 结构信号（供 Rust 侧终态判定）：是否仍在流式生成（存在可见的「停止生成」控件）。
         //   ★ E2：优先在**会话容器内**扫描（`loc.el`），容器内没有再退化到全文档兜底。
-        streaming: pageStreaming(loc.el),
+        streaming,
         // ★ 结构信号：**末块此刻只有思考过程**（切不出回答）→ 回答还没开始，否决终态。
         pending: parts.length ? !!parts[parts.length - 1].pending : false,
         // ★ 「已写完」正向信号：Rust 侧以它为终态「完成」的必要条件（见 readback::decide_done）。
@@ -2532,9 +2649,8 @@
       return false;
     }
   }
-  // DeepSeek retains the loading indicator after upload, under an opacity:0
-  // overlay. Check the ancestor chain only inside the attachment boundary.
-  function attachmentNodeVisible(el, root) {
+  // DeepSeek 会把结束后的加载图标保留在透明层内。只检查到当前消息或附件区域为止。
+  function visibleWithin(el, root) {
     for (let node = el; node; node = node.parentElement) {
       const style = window.getComputedStyle(node);
       if (style.display === 'none' || style.visibility === 'hidden' ||
@@ -2550,12 +2666,12 @@
     if (!root) return false;
     const busy = '[aria-busy="true"], [role="progressbar"]' +
       (location.hostname === 'chat.deepseek.com' ? ', .ds-loading' : '');
-    if (Array.from(root.querySelectorAll(busy)).some(el => attachmentNodeVisible(el, root))) return false;
+    if (Array.from(root.querySelectorAll(busy)).some(el => visibleWithin(el, root))) return false;
     const imgs = root.querySelectorAll('img');
     for (let i = 0; i < imgs.length; i++) {
       const src = String(imgs[i].getAttribute('src') || '');
       if (src && !attachmentBaseline.has(src) && /^(blob:|data:image\/|https?:)/i.test(src) &&
-          attachmentNodeVisible(imgs[i], root)) {
+          visibleWithin(imgs[i], root)) {
         const r = imgs[i].getBoundingClientRect();
         if (r.width > 8 && r.height > 8) return true;
       }

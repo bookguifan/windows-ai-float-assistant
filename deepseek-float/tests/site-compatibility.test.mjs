@@ -7,11 +7,468 @@ function page(url='https://fixture.test/'){
  const dom=new JSDOM('<main><div id="messages"></div><form><textarea></textarea></form></main>',{runScripts:'outside-only',url});
  const w=dom.window,d=w.document;
  w.HTMLElement.prototype.getBoundingClientRect=function(){return {width:600,height:40,top:this.tagName==='TEXTAREA'||this.tagName==='BUTTON'?700:100,bottom:this.tagName==='TEXTAREA'||this.tagName==='BUTTON'?740:140,left:0,right:600}};
- w.eval(source.replace('  const api = {','  const api = {splitBlock,tailHasEcho,findFileInput,'));
+ w.eval(source.replace('  const api = {','  const api = {splitBlock,splitCacheStats,tailHasEcho,findFileInput,'));
  const api=w.__DSFLOAT__,messages=d.querySelector('#messages');
  function message(role,text){const el=d.createElement('div');el.dataset.messageAuthorRole=role;const p=d.createElement('p');p.textContent=text;el.append(p);messages.append(el);return el}
  return {w,d,api,message,close:()=>w.close()};
 }
+
+const turns = [
+ ['chat.deepseek.com', (q,a)=>`<div data-message-author-role="user"><p>${q}</p></div><div data-message-author-role="assistant"><p>${a}</p></div>`],
+ ['chatgpt.com', (q,a)=>`<div data-user-message-bubble>${q}</div><div data-dil-message-id="a"><p>${a}</p></div>`],
+ ['gemini.google.com', (q,a)=>`<user-query><p class="query-text-line">${q}</p></user-query><model-response><message-content><p>${a}</p></message-content></model-response>`],
+ ['www.kimi.com', (q,a)=>`<div class="segment-user"><p class="user-content__text">${q}</p></div><div class="segment-assistant"><div class="markdown-container"><p>${a}</p></div></div>`],
+ ['www.qianwen.com', (q,a)=>`<div data-chat-question-wrap><div class="question-text-card">${q}</div></div><div data-chat-answers-wrap><div class="answer-common-card"><div class="qk-markdown"><p>${a}</p></div></div></div>`],
+ ['chatglm.cn', (q,a)=>`<div class="conversation-item"><div class="question"><div class="question-txt">${q}</div></div><div class="answer"><div class="answer-content-wrap"><p>${a}</p></div></div></div>`],
+];
+for (const [host,turn] of turns) {
+ test(host+' keeps subsequent panel questions out of the selection result',()=>{
+  const p=page('https://'+host+'/');
+  try {
+   const list=p.d.querySelector('#messages');
+   p.api.prepareSend('本轮划词问题');
+   list.innerHTML=turn('本轮划词问题','这是本轮的回答，正在生成一些具体的检索内容。');
+   assert.equal(p.api.sendEvidence('本轮划词问题'),'sent');
+   list.insertAdjacentHTML('beforeend',turn('手动追问','其他轮回答，不属于当前结果卡。'));
+   const snap=p.api.snapshotConversation('本轮划词问题',false);
+   assert.deepEqual(Array.from(snap.roles),['user','assistant']);
+   assert.match(snap.texts.at(-1),/这是本轮的回答/);
+  } finally { p.close(); }
+ });
+}
+
+for(const [host,turn] of turns.slice(1)){
+ test(host+' only splits the last eight messages on each long conversation poll',()=>{
+  const p=page('https://'+host+'/');
+  try {
+   const list=p.d.querySelector('#messages');
+   list.innerHTML=Array.from({length:40},(_,i)=>turn('问题'+i,'回答'+i)).join('');
+   for(let poll=0;poll<2;poll++){
+    const before=p.api.splitCacheStats();
+    const s=p.api.snapshotConversation('',false);
+    const after=p.api.splitCacheStats();
+    assert.equal(s.texts.length,8);
+    assert.match(s.texts[0],/问题36/);
+    assert.match(s.texts.at(-1),/回答39/);
+    assert.equal(after.hits+after.misses-before.hits-before.misses,8);
+   }
+  } finally { p.close(); }
+ });
+}
+
+test('ChatGPT preserves the first fragment and identity at the history boundary',()=>{
+ const p=page('https://chatgpt.com/');
+ try {
+  const list=p.d.querySelector('#messages');
+  list.innerHTML='<section data-talvt-turn-state="complete"><div data-dil-message-id="a">首段</div></section>';
+  const snap=()=>p.api.snapshotConversation('',false);
+  const firstId=snap().messageIds[0];
+  list.firstElementChild.insertAdjacentHTML('beforeend','<div data-dil-message-id="b">末段</div>');
+  list.insertAdjacentHTML('beforeend',turns[1][1]('追问','回答').repeat(3)+'<div data-user-message-bubble>最新问题</div>');
+  const s=snap();
+  assert.equal(s.texts.length,8);
+  assert.equal(s.messageIds[0],firstId);
+  assert.match(s.texts[0],/首段[\s\S]*末段/);
+  assert.equal(s.roles.at(-1),'user');
+ } finally { p.close(); }
+});
+
+test('ChatGLM keeps an unanswered question and drops only the oldest question',()=>{
+ const p=page('https://chatglm.cn/');
+ try {
+  const list=p.d.querySelector('#messages');
+  list.innerHTML=Array.from({length:4},(_,i)=>turns[5][1]('问题'+i,'回答'+i)).join('')+
+   '<div class="conversation-item"><div class="question"><div class="question-txt">最新问题</div></div></div>';
+  const s=p.api.snapshotConversation('',false);
+  assert.equal(s.texts.length,8);
+  assert.match(s.texts[0],/回答0/);
+  assert.match(s.texts.at(-1),/最新问题/);
+  assert.equal(s.done,false);
+ } finally { p.close(); }
+});
+
+test('empty Kimi tool placeholders cannot evict the current question and answer',()=>{
+ const p=page('https://kimi.com/');
+ try {
+  p.api.prepareSend('检索');
+  p.d.querySelector('#messages').innerHTML=turns[3][1]('检索','正文')+
+   '<div class="segment-assistant"><div class="toolcall-flow"><div class="markdown-container">工具</div></div></div>'.repeat(10);
+  const s=p.api.snapshotConversation('检索',false);
+  assert.equal(s.requestBound,true);
+  assert.match(s.texts.at(-1),/正文/);
+ } finally { p.close(); }
+});
+
+test('identical full tails require actual appended nodes, not a rerender',()=>{
+ const p=page('https://chatgpt.com/');
+ try {
+  const list=p.d.querySelector('#messages');
+  const turn='<section data-talvt-turn-state="complete">'+turns[1][1]('计算17+25','42')+'</section>';
+  list.innerHTML=turn.repeat(4);
+  p.api.prepareSend('计算17+25');
+  assert.equal(p.api.sendEvidence('计算17+25'),'unknown');
+  list.insertAdjacentHTML('beforeend',turn);
+  const s=p.api.snapshotConversation('计算17+25',false);
+  assert.equal(s.requestBound,true);
+  assert.equal(s.done,true);
+  assert.match(s.texts[1],/42/);
+  p.api.prepareSend('计算17+25',true);
+  list.innerHTML=turn.repeat(5);
+  assert.equal(p.api.sendEvidence('计算17+25'),'unknown');
+ } finally { p.close(); }
+});
+
+test('moving an existing question below the last answer is not a new send',()=>{
+ const p=page('https://chatgpt.com/');
+ try {
+  const list=p.d.querySelector('#messages');
+  list.innerHTML=turns[1][1]('同一问题','旧回答');
+  p.api.prepareSend('同一问题');
+  list.append(list.firstElementChild);
+  assert.equal(p.api.sendEvidence('同一问题'),'unknown');
+ } finally { p.close(); }
+});
+
+test('a previous binding cannot confirm a different prompt or a later request',()=>{
+ const p=page('https://chatgpt.com/');
+ try {
+  p.w.__dsfloatRequest=81;
+  p.api.prepareSend('当前问题');
+  p.d.querySelector('#messages').innerHTML=turns[1][1]('当前问题','已绑定的回答');
+  assert.equal(p.api.sendEvidence('当前问题'),'sent');
+  assert.equal(p.api.sendEvidence('新问题'),'unknown');
+  p.w.__dsfloatRequest++;
+  const stale=p.api.snapshotConversation('当前问题',false);
+  assert.equal(stale.requestBound,false);
+  assert.equal(stale.texts.length,0);
+ } finally { p.close(); }
+});
+
+test('an empty reused answer placeholder does not qualify a stale answer as fresh',()=>{
+ const p=page('https://gemini.google.com/');
+ try {
+  p.d.querySelector('#messages').innerHTML=turns[2][1]('旧问题','旧的回答内容');
+  p.api.prepareSend('新问题');
+  p.d.querySelector('user-query p').textContent='新问题';
+  const body=p.d.querySelector('message-content p');
+  body.textContent='';
+  assert.equal(p.api.sendEvidence('新问题'),'sent');
+  body.textContent='旧的回答内容';
+  assert.equal(p.api.snapshotConversation('新问题',false).texts.length,1);
+  body.textContent='新生成的内容';
+  assert.match(p.api.snapshotConversation('新问题',false).texts.at(-1),/新生成/);
+ } finally { p.close(); }
+});
+
+test('Kimi skips nested tool output and reads all answer fragments once',()=>{
+ const p=page('https://kimi.com/');
+ try {
+  p.api.prepareSend('检索');
+  p.d.querySelector('#messages').innerHTML=turns[3][1]('检索','第一段');
+  const answer=p.d.querySelector('.segment-assistant');
+  answer.insertAdjacentHTML('afterbegin','<div class="toolcall-content-text"><div class="markdown-container">工具输出</div></div>');
+  answer.insertAdjacentHTML('beforeend','<div class="markdown-container"><div class="markdown-container"><p>第二段</p></div></div>');
+  const snapshot=p.api.snapshotConversation('检索',false);
+  const text=snapshot.texts.at(-1);
+  assert.equal(snapshot.thinking.at(-1),'');
+  assert.doesNotMatch(text,/工具输出/);
+  assert.match(text,/第一段[\s\S]*第二段/);
+  assert.equal(text.match(/第二段/g).length,1);
+ } finally { p.close(); }
+});
+
+for(const [index,selector,actions] of [
+ [2,'model-response','<button aria-label="复制"></button><button aria-label="重做"></button>'],
+ [3,'.segment-assistant','<div class="segment-assistant-actions"><svg name="Copy"></svg><svg name="Refresh"></svg></div>'],
+ [5,'.answer','<i class="shim copy canuse"></i><i class="shim regenerate canuse"></i>'],
+]){
+ const [host,turn]=turns[index];
+ test(host+' ignores hidden completion actions and controls in intermediate output',()=>{
+  const p=page('https://'+host+'/');
+  try {
+   p.api.prepareSend('检索');
+   p.d.querySelector('#messages').innerHTML=turn('检索','当前回答');
+   const answer=p.d.querySelector(selector);
+   const intermediate=answer.querySelector('message-content') || answer;
+   intermediate.insertAdjacentHTML('beforeend','<div class="thinking-content toolcall-flow">'+actions+'</div>');
+   const done=()=>p.api.snapshotConversation('检索',false).done;
+   assert.equal(done(),false);
+   answer.insertAdjacentHTML('beforeend','<div hidden>'+actions+'</div>');
+   assert.equal(done(),false);
+   answer.lastElementChild.hidden=false;
+   assert.equal(done(),true);
+  } finally { p.close(); }
+ });
+}
+
+test('DeepSeek without role attributes ignores the next question after the answer',()=>{
+ const p=page('https://chat.deepseek.com/');
+ try {
+  const list=p.d.querySelector('#messages');
+  const turn=(q,a)=>'<div><div class="ds-message">'+q+'</div></div>'+
+   '<div><div class="ds-message"><div class="ds-markdown ds-assistant-message-main-content">'+a+'</div></div></div>';
+  p.api.prepareSend('当前问题');
+  list.innerHTML=turn('当前问题','这是本次合成测试回答的正文，尚未结束。')+turn('追问','不应读到这条回答。');
+  const s=p.api.snapshotConversation('当前问题',false);
+  assert.deepEqual(Array.from(s.roles),['user','assistant']);
+  assert.match(s.texts.at(-1),/本次合成/);
+ } finally { p.close(); }
+});
+
+test('ChatGPT recognizes a user bubble inside its message wrapper',()=>{
+ const p=page('https://chatgpt.com/');
+ try {
+  p.api.prepareSend('当前问题');
+  p.d.querySelector('#messages').innerHTML='<div data-dil-message-id="q"><div data-user-message-bubble>当前问题</div></div>'+
+   '<div data-dil-message-id="a">合成回答</div>';
+  const s=p.api.snapshotConversation('当前问题',false);
+  assert.deepEqual(Array.from(s.roles),['user','assistant']);
+ } finally { p.close(); }
+});
+
+test('ChatGPT search fragments form one answer and all must finish rendering',()=>{
+ const p=page('https://chatgpt.com/');
+ try {
+  p.api.prepareSend('本轮问题');
+  p.d.querySelector('#messages').innerHTML='<div data-user-message-bubble>本轮问题</div>'+
+   '<div data-talvt-turn-state="complete"><div data-dil-message-id="1" data-d-streaming-reveal><p>第一段说明</p></div>'+
+   '<div data-dil-message-id="2"><p>第二段结论</p></div></div>';
+  const snap=()=>p.api.snapshotConversation('本轮问题',false);
+  assert.equal(snap().done,false);
+  p.d.querySelector('[data-d-streaming-reveal]').removeAttribute('data-d-streaming-reveal');
+  const answer=snap();
+  assert.equal(answer.done,true);
+  assert.equal(answer.texts.length,2);
+  assert.equal(answer.thinking[1],'');
+  assert.match(answer.texts[1],/第一段说明[\s\S]*第二段结论/);
+ } finally { p.close(); }
+});
+
+test('a resend or stop button and disabled send wrappers cannot submit the selection',()=>{
+ const p=page();
+ try {
+  p.d.querySelector('textarea').value='划词问题';
+  p.d.querySelector('form').insertAdjacentHTML('beforeend',
+   '<button type="button">重新发送</button><button type="button" data-testid="stop-button" class="send">暂停</button>'+
+   '<span aria-disabled="true"><button type="button">发送</button></span>');
+  let clicks=0;
+  p.d.querySelector('form').onclick=()=>clicks++;
+  assert.equal(p.api.submit('划词问题',0),'no-send-button');
+  assert.equal(clicks,0);
+ } finally { p.close(); }
+});
+
+test('DeepSeek completed action icons remain completion evidence when hover opacity hides them', () => {
+ const p=page('https://chat.deepseek.com/');
+ try {
+  p.api.prepareSend('联网检索测试');
+  p.message('user','联网检索测试');
+  const block=p.message('assistant','这是一段已完整生成、附带网页来源的合成回答。');
+  block.firstChild.className='ds-markdown ds-assistant-message-main-content';
+  block.insertAdjacentHTML('beforeend','<div role="button" class="ds-button">31 个网页</div>');
+  assert.equal(p.api.snapshotConversation('联网检索测试',false).done,false,'sources alone do not prove completion');
+  block.insertAdjacentHTML('beforeend','<div role="button" class="ds-button" style="opacity:0"><svg><path d="M6.14929 4.02032 C1 2 3"></path></svg></div><div role="button" class="ds-button" style="opacity:0"><svg><path d="M7.92136 0.349152 C1 2 3"></path></svg></div>');
+  assert.equal(p.api.splitBlock(block).done,true,'hover-only action opacity must not turn a completed answer into a timeout');
+  const snapshot=p.api.snapshotConversation('联网检索测试',false);
+  assert.equal(snapshot.requestBound,true);
+  assert.equal(snapshot.done,true);
+  assert.deepEqual(Array.from(snapshot.roles),['user','assistant']);
+  assert.match(snapshot.texts.at(-1),/已完整生成/);
+  const redo=block.lastElementChild;
+  redo.style.visibility='hidden';
+  assert.equal(p.api.splitBlock(block).done,false);
+  redo.style.visibility='visible';
+  redo.setAttribute('aria-disabled','true');
+  assert.equal(p.api.splitBlock(block).done,false);
+  redo.previousElementSibling.append(redo.firstChild);
+  redo.remove();
+  assert.equal(p.api.splitBlock(block).done,false,'one button cannot prove both actions');
+ } finally {p.close();}
+});
+
+test('completion controls are rechecked when CSS visibility changes without message DOM changes', () => {
+ const p=page('https://chat.deepseek.com/');
+ try {
+  const block=p.message('assistant','正文不变，仅完成控件由隐藏变为显示。');
+  block.firstChild.className='ds-markdown ds-assistant-message-main-content';
+  block.insertAdjacentHTML('beforeend','<button class="completion" aria-label="重新生成"></button>');
+  const style=p.d.createElement('style');style.textContent='.completion {display:none}';p.d.head.append(style);
+  assert.equal(p.api.splitBlock(block).done,false);
+  style.remove();
+  assert.equal(p.api.splitBlock(block).done,true,'cached answer text cannot freeze a stale completion signal');
+  p.d.head.append(style);
+  assert.equal(p.api.splitBlock(block).done,false);
+ } finally {p.close();}
+});
+
+function searchAnswer(url='https://chat.deepseek.com/') {
+ const p=page(url), q='本轮检索测试';
+ let now=0;
+ p.w.performance.now=()=>now;
+ p.api.prepareSend(q);
+ p.message('user',q);
+ const block=p.message('assistant','');
+ block.innerHTML='<div class="ds-message"><div>已思考</div><div class="ds-markdown ds-assistant-message-main-content">这是一段可以回读的合成回答。</div></div><div class="ds-flex"></div>';
+ const row=block.lastElementChild;
+ row.innerHTML=[1,2,3].map(i=>'<div role="button" class="ds-button"><svg><path d="M'+i+' 0"/></svg></div>').join('');
+ p.d.querySelector('form').insertAdjacentHTML('beforeend','<div role="button" aria-disabled="true" class="ds-button--primary ds-button--circle"><svg><path d="M7 1V15.0417H7V3.95579"/></svg></div>');
+ const snap=ms=>{now=ms;const s=p.api.snapshotConversation(q,false);assert.equal(s.ok,true);return s;};
+ return {...p,block,row,snap};
+}
+
+test('a full conversation tail can shift by one while the confirmed question is remounted',()=>{
+ const p=page('https://gemini.google.com/app');
+ try {
+  const turn=turns[2][1], list=p.d.querySelector('#messages');
+  list.innerHTML=Array.from({length:4},(_,i)=>turn('历史问题'+i,'历史回答'+i)).join('');
+  p.api.prepareSend('当前问题');
+  list.insertAdjacentHTML('beforeend','<user-query><p class="query-text-line">当前问题</p></user-query>');
+  assert.equal(p.api.sendEvidence('当前问题'),'sent');
+  list.innerHTML=list.innerHTML+'<model-response><message-content>当前回答</message-content></model-response>';
+  const snap=()=>p.api.snapshotConversation('当前问题',false);
+  assert.equal(snap().requestBound,true);
+  assert.match(snap().texts.at(-1),/当前回答/);
+  list.innerHTML=Array.from({length:3},(_,i)=>turn('其他问题'+i,'其他回答'+i)).join('')+turn('当前问题','别的会话');
+  assert.equal(snap().requestBound,false);
+ } finally {p.close();}
+});
+
+test('a short DeepSeek follow-up and its one-digit answer bind without generic length guesses',()=>{
+ const p=page('https://chat.deepseek.com/');
+ try {
+  p.api.prepareSend('1+1');
+  const list=p.d.querySelector('#messages');
+  list.innerHTML='<div><div class="ds-message">1+1</div></div>'+
+   '<div><div class="ds-message"><div class="ds-markdown ds-assistant-message-main-content">2</div></div>'+
+   '<div class="ds-flex"><button>复制</button></div></div>';
+  assert.equal(p.api.sendEvidence('1+1'),'sent');
+  const s=p.api.snapshotConversation('1+1',false);
+  assert.equal(s.done,true);
+  assert.match(s.texts[1],/2/);
+ } finally {p.close();}
+});
+
+test('a long unrelated scrolling sidebar does not mask a short DeepSeek conversation',()=>{
+ const p=page('https://chat.deepseek.com/');
+ try {
+  const history=p.d.createElement('aside');
+  history.innerHTML='<div>历史会话</div><div>'+'无关文字'.repeat(60)+'</div>';
+  history.style.overflowY='auto';
+  Object.defineProperties(history,{scrollHeight:{value:1200},clientHeight:{value:360}});
+  p.d.body.prepend(history);
+  p.api.prepareSend('回答问题');
+  p.message('user','回答问题');
+  p.message('assistant','这是一个正确的简短答案，应当从对话区读取。');
+  assert.equal(p.api.sendEvidence('回答问题'),'sent');
+ } finally {p.close();}
+});
+
+test('DeepSeek search citations and history titles containing stop are not generation controls',()=>{
+ const p=searchAnswer();
+ try {
+  p.block.querySelector('.ds-markdown').insertAdjacentHTML('beforeend','<a title="如何停止 Windows 服务">来源</a>');
+  p.d.body.insertAdjacentHTML('beforeend','<aside><button>Stopwatch usage</button></aside>');
+  assert.equal(p.snap(0).streaming,false);
+  assert.equal(p.snap(5000).done,true);
+ } finally {p.close();}
+});
+
+test('a stop-generating-response control is recognized throughout generation',()=>{
+ const p=searchAnswer();
+ try {
+  const arrow=p.d.querySelector('form [role="button"]');
+  for(const text of ['Stop generating response','停止生成回答','停止输出 (Esc)']) {
+   arrow.setAttribute('aria-label',text);
+   assert.equal(p.snap(0).streaming,true,text);
+  }
+ } finally {p.close();}
+});
+
+test('an icon-only stop button in the composer still prevents completion',()=>{
+ const p=searchAnswer();
+ try {
+  p.d.querySelector('form').insertAdjacentHTML('beforeend','<button type="button" data-testid="stop-button"><svg></svg></button>');
+  assert.equal(p.snap(0).streaming,true);
+  assert.equal(p.snap(5000).done,false);
+  p.d.querySelector('[data-testid="stop-button"]').remove();
+  assert.equal(p.snap(6000).done,false);
+  assert.equal(p.snap(11000).done,true);
+ } finally {p.close();}
+});
+
+test('DeepSeek new action icons need a stable current answer and restored send arrow for five seconds',()=>{
+ const p=searchAnswer();
+ try {
+  assert.equal(p.snap(0).requestBound,true);
+  assert.equal(p.snap(4999).done,false);
+  p.block.querySelector('.ds-markdown').append('最后一段。');
+  assert.equal(p.snap(5000).done,false);
+  assert.equal(p.snap(9999).done,false);
+  assert.equal(p.snap(10000).done,true);
+  p.w.__dsfloatRequest=2;
+  assert.equal(p.snap(16000).done,false,'a later request cannot inherit completion');
+ } finally {p.close();}
+});
+
+test('DeepSeek real action row with seven buttons and no inline SVG can finish a search answer',()=>{
+ const p=searchAnswer();
+ try {
+  p.block.querySelector('.ds-message').insertAdjacentHTML('beforeend','<div>39 个网页</div>');
+  p.row.innerHTML='<div role="button"><span></span></div>'.repeat(7);
+  const arrow=p.d.querySelector('form [role="button"]');
+  const icon=arrow.firstElementChild;
+  icon.remove();
+  assert.equal(p.snap(0).done,false);
+  assert.equal(p.snap(6000).done,false,'action row without send arrow is insufficient');
+  arrow.append(icon);
+  assert.equal(p.snap(6100).done,false);
+  assert.equal(p.snap(11099).done,false);
+  assert.equal(p.snap(11100).done,true);
+  for (const button of Array.from(p.row.children).slice(2)) button.setAttribute('aria-disabled','true');
+  assert.equal(p.snap(18000).done,false,'a couple of unrecognized controls are not an action group');
+ } finally {p.close();}
+});
+
+test('DeepSeek compatibility completion resets on stop, busy search, or missing actions or arrow',()=>{
+ const p=searchAnswer();
+ try {
+  const arrow=p.d.querySelector('form [role="button"]');
+  const busy=p.block.querySelector('.ds-message');
+  let ms=0;
+  for(const [el,attr,value] of [[arrow,'aria-label','停止生成'],[busy,'aria-busy','true'],[arrow,'hidden',''],[p.row,'hidden','']]){
+   assert.equal(p.snap(ms).done,false);
+   el.setAttribute(attr,value);
+   assert.equal(p.snap(ms+=6000).done,false,attr);
+   el.removeAttribute(attr);
+   assert.equal(p.snap(ms+=100).done,false);
+  }
+  p.row.replaceChildren(p.row.firstChild);
+  assert.equal(p.snap(ms+6000).done,false);
+  assert.equal(p.snap(ms+12000).done,false);
+ } finally {p.close();}
+});
+
+test('other sites do not use DeepSeek action row completion',()=>{
+ const p=searchAnswer('https://fixture.test/');
+ try {assert.equal(p.snap(0).done,false);assert.equal(p.snap(6000).done,false);} finally {p.close();}
+});
+
+test('DeepSeek ignores copy inside the answer and hidden loaders, waits while search is active',()=>{
+ const p=searchAnswer();
+ try {
+  const body=p.block.querySelector('.ds-markdown');
+  body.insertAdjacentHTML('beforeend','<pre><button aria-label="复制代码"></button></pre>');
+  const status=p.d.createElement('div');
+  status.setAttribute('role','status');
+  status.textContent='正在搜索…';
+  p.block.firstChild.prepend(status);
+  assert.equal(p.snap(0).done,false);
+  assert.equal(p.snap(6000).done,false);
+  status.hidden=true;
+  assert.equal(p.snap(6100).done,false);
+  assert.equal(p.snap(11100).done,true);
+ } finally {p.close();}
+});
 
 test('ChatGPT prose word spans preserve authored newline breaks in result HTML', () => {
  const p=page('https://chatgpt.com/');

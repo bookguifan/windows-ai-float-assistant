@@ -132,16 +132,16 @@ pub fn host_of(u: &str) -> String {
     host.to_ascii_lowercase()
 }
 
-/// URL 是否表示面板停在**登录页**（路径含 `sign_in` 登录段）。
-///
-/// 与 `host_of` 同口径、成为唯一判定源：`lib::panel_state` 与 `readback::url_needs_login`
-/// 都调它，杜绝同一语义两处实现分叉（审核 P2）。刻意按**路径段**匹配而非裸
-/// `contains('/sign_in')`：先去掉 query/fragment，再按 `/` 切段 —— query/fragment 里恰好
-/// 含 `sign_in` 时不会误判（审核 P2 关注点：`/sign_in` 误掐正常提问），而 `/sign_in`、
-/// `/app/sign_in`、`/sign_in/` 等真实登录路径都能命中。
+/// 与 workflow::panel_guarded 使用相同的登录路径段，忽略查询参数和片段。
 pub fn url_is_sign_in(u: &str) -> bool {
-    let no_qf = u.split(['?', '#']).next().unwrap_or(u);
-    no_qf.split('/').any(|seg| seg == "sign_in")
+    tauri::Url::parse(u).is_ok_and(|url| {
+        url.path().split('/').any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "login" | "log-in" | "signin" | "sign_in" | "sign-in"
+            )
+        })
+    })
 }
 
 /// ★ 面板网址合法性校验（注入防护的安全网关）。
@@ -503,6 +503,19 @@ mod tests {
     fn host_of_handles_ipv6_literal() {
         assert_eq!(host_of("http://[::1]:8080/"), "::1");
         assert_eq!(host_of("https://[2001:db8::1]/"), "2001:db8::1");
+    }
+
+    #[test]
+    fn login_paths_match_the_panel_send_guard_across_sites() {
+        for route in ["login", "log-in", "signin", "sign_in", "sign-in", "SignIn"] {
+            assert!(url_is_sign_in(&format!(
+                "https://example.org/auth/{route}/"
+            )));
+        }
+        assert!(!url_is_sign_in(
+            "https://example.org/c/login-help?next=/login"
+        ));
+        assert!(!url_is_sign_in("https://example.org/c/1#/signin"));
     }
 
     #[test]

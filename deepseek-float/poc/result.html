@@ -1429,8 +1429,21 @@
           const revision = session.revision;
           const foot = el('div', 'foot');
           if (turn.streaming) {
+            if (turn.sendState && !['reading','sending'].includes(turn.sendState)) return foot;
             const hint = el('span', 'hint');
-            hint.textContent = '生成中…';
+            if (turn.sendState === 'sending') {
+              hint.textContent = turn.sendMessage || '发送中…';
+            } else if (!turn.text) {
+              hint.textContent = turn.thinking ? '思考中…' : '读取中…';
+            } else {
+              hint.textContent = '生成中…';
+              // 新增量会替换本轮节点。停顿时仅切换提示，是否完成仍由回读流程决定。
+              window.setTimeout(function () {
+                if (!hint.isConnected) return;
+                hint.textContent = '正在确认回答…';
+                mdEl.querySelector('.caret')?.remove();
+              }, 2400);
+            }
             foot.appendChild(hint);
             return foot;
           }
@@ -1523,7 +1536,7 @@
             return '发送复核未通过：提问可能尚未发出，请检查面板输入框';
           }
           if (turn.sessionExpired) {
-            return 'DeepSeek 登录已失效，请在面板重新登录后重试';
+            return '请在面板重新登录当前站点后重试';
           }
           if (turn.injectionSuspected) {
             return '本回答含有可执行脚本特征，已仅作文本展示，请谨慎核对';
@@ -1575,9 +1588,10 @@
           }
           root.appendChild(md);
 
-          if (turn.sendState) {
+          if (turn.sendState && turn.sendState !== 'complete' &&
+              !(turn.streaming && ['sending','reading'].includes(turn.sendState))) {
             const status = el('div', 'note');
-            status.textContent = turn.sendMessage || ({sending:'发送中…',reading:'读取中…',failed:'未提交',uncertain:'发送结果不确定，请打开面板核对；不会自动重复提交',complete:'已完成','timed-out':'读取超时',cancelled:'已取消'}[turn.sendState] || '');
+            status.textContent = turn.sendMessage || ({sending:'发送中…',reading:'读取中…',failed:'未提交',uncertain:'发送结果不确定，请打开面板核对；不会自动重复提交','timed-out':'读取超时',cancelled:'已取消'}[turn.sendState] || '');
             root.appendChild(status);
             if (turn.sendState === 'failed') {
               const retry = el('button', 'resume'); retry.type='button'; retry.dataset.sendRetry=''; retry.textContent='重试发送';
@@ -1589,11 +1603,14 @@
               }); root.appendChild(retry);
             }
           }
-          const note = turn.sendState === 'failed' ? '' : String(turn.note || '');
-          if (note) {
+          // 新版已用 sendMessage 显示超时，旧数据才需要单独渲染 note。
+          const legacyNote = !turn.sendState && !turn.complete && !turn.streaming && turn.note;
+          if (legacyNote) {
             const n = el('div', 'note');
-            n.textContent = note;
+            n.textContent = legacyNote;
             root.appendChild(n);
+          }
+          if (legacyNote || (turn.sendState === 'timed-out' && !turn.complete && !turn.streaming)) {
             // 「继续读取」：超时降级时把回读参数重放一轮，就地补齐末轮（见 readback::resume）。
             const rb = el('button', 'resume');
             rb.type='button';
