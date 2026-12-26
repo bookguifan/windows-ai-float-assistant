@@ -8,7 +8,10 @@ const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 // Copy only indexed, byte-verified legal materials. Never collect a working
 // directory or a previous release directory into the ZIP.
-export function assembleRelease({ materials, binary, output, releaseNotes }) {
+export function assembleRelease({ materials, binary, output, releaseNotes, version }) {
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new Error('Invalid release version');
+  }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'float-release-'));
   const payload = path.join(temporary, 'payload');
   fs.mkdirSync(payload);
@@ -42,7 +45,8 @@ export function assembleRelease({ materials, binary, output, releaseNotes }) {
       files.push(name);
     }
     fs.copyFileSync(binary, path.join(payload, 'deepseek-float.exe'));
-    fs.writeFileSync(path.join(payload, 'HASH.txt'), sha256(fs.readFileSync(binary)).toUpperCase() + os.EOL);
+    const exeHash = sha256(fs.readFileSync(path.join(payload, 'deepseek-float.exe'))).toUpperCase();
+    fs.writeFileSync(path.join(payload, 'HASH.txt'), exeHash + os.EOL);
     files.push('deepseek-float.exe', 'HASH.txt');
     if (releaseNotes) {
       fs.copyFileSync(releaseNotes, path.join(payload, 'RELEASE_NOTES.md'));
@@ -53,7 +57,7 @@ export function assembleRelease({ materials, binary, output, releaseNotes }) {
       return `${name},${sha256(bytes)},${bytes.length}`;
     });
     fs.writeFileSync(path.join(payload, 'CHECKSUMS.csv'), 'path,sha256,bytes\n' + checksums.join('\n') + '\n');
-    const zipName = 'windows-ai-float-assistant-v0.1.0-beta.2-windows-x64.zip';
+    const zipName = `windows-ai-float-assistant-v${version}-windows-x64.zip`;
     const temporaryZip = path.join(temporary, zipName);
     execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       "$ErrorActionPreference = 'Stop'; $items = @(Get-ChildItem -LiteralPath $env:FLOAT_RELEASE_PAYLOAD | ForEach-Object FullName); Compress-Archive -LiteralPath $items -DestinationPath $env:FLOAT_RELEASE_ZIP -CompressionLevel Optimal"],
@@ -65,7 +69,8 @@ export function assembleRelease({ materials, binary, output, releaseNotes }) {
     const zip = path.join(output, zipName);
     fs.copyFileSync(temporaryZip, zip);
     fs.writeFileSync(zip + '.sha256', `${zipHash}  ${zipName}${os.EOL}`);
-    return { zip, zipHash, exeHash: sha256(fs.readFileSync(binary)).toUpperCase(), files: files.length + 1 };
+    fs.writeFileSync(path.join(output, 'SHA256SUMS'), `${zipHash}  ${zipName}\n${exeHash}  deepseek-float.exe\n`);
+    return { zip, zipHash, exeHash, files: files.length + 1 };
   } finally {
     // mkdtemp produced this absolute directory under the system temp directory.
     if (path.dirname(temporary) !== path.resolve(os.tmpdir())) throw new Error('Invalid temporary package directory');

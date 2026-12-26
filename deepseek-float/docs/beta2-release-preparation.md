@@ -1,6 +1,6 @@
 # 发布与维护
 
-更新：2026-11-05。[v0.1.0-beta.2 Pre-release 已公开](https://github.com/bookguifan/windows-ai-float-assistant/releases/tag/v0.1.0-beta.2)，Tag 指向 `a67fa0d1c84989e995d023867a98bff304e0e1e9`。应用内部版本仍为 `0.1.0`。已发布 ZIP 和 Tag 不随后续文档清理修改，也不重新打包。
+当前版本为 [v0.1.0-beta.3](beta3-release-notes.md)，内部版本为 `0.1.0-beta.3`。ZIP 文件名取自项目版本，`SHA256SUMS` 列出 ZIP 和 EXE 的摘要。[已发布的 Beta.2](https://github.com/bookguifan/windows-ai-float-assistant/releases/tag/v0.1.0-beta.2) 附件与 Tag 保持不变。
 
 ## 一套开发与 CI
 

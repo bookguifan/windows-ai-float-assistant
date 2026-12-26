@@ -261,10 +261,11 @@ function deliverArtifacts() {
     throw new Error(`未找到构建产物 ${path.relative(root, bin)}（cargo build 未产出？）`);
   }
   const result = assembleRelease({
+    version: packageJson.version,
     binary: bin,
     materials: path.join(root, "distribution", "windows"),
     output: path.join(root, "release"),
-    releaseNotes: path.join(root, "docs", "beta2-release-notes-draft.md"),
+    releaseNotes: path.join(root, "docs", "beta3-release-notes.md"),
   });
   console.log(`✓ EXE SHA256: ${result.exeHash}`);
   console.log(`✓ ZIP: ${path.relative(root, result.zip)} (${result.files} files)`);

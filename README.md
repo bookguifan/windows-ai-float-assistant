@@ -4,38 +4,27 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)](#系统要求)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Beta](https://img.shields.io/badge/Beta-v0.1.0--beta.2-orange)](https://github.com/bookguifan/windows-ai-float-assistant/releases/tag/v0.1.0-beta.2)
+[![Beta](https://img.shields.io/badge/Beta-v0.1.0--beta.3-orange)](deepseek-float/docs/beta3-release-notes.md)
 [![CI](https://github.com/bookguifan/windows-ai-float-assistant/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bookguifan/windows-ai-float-assistant/actions/workflows/ci.yml)
 
-> v0.1.0-beta.2 已发布。智能划词增强默认开启，优先 UIA / 原生读取；自动复制回退默认关闭，开启或更换快捷键需要本次运行的原生风险确认。复杂格式剪贴板可能被覆盖且无法恢复；请先阅读[已知限制](deepseek-float/docs/beta2-known-issues.md)。
+> [v0.1.0-beta.3 版本说明](deepseek-float/docs/beta3-release-notes.md)涵盖收藏夹编辑、划词工具条设置和多站点回答回读改进。自动复制回退默认关闭，授权后复杂格式剪贴板可能被覆盖且无法恢复。
 
 ## 下载 Windows 版
 
-**[下载 v0.1.0-beta.2 · Windows x64 ZIP](https://github.com/bookguifan/windows-ai-float-assistant/releases/download/v0.1.0-beta.2/windows-ai-float-assistant-v0.1.0-beta.2-windows-x64.zip)**
+**[下载 Windows x64 绿色版](https://github.com/bookguifan/windows-ai-float-assistant/releases)** · [反馈问题](https://github.com/bookguifan/windows-ai-float-assistant/issues)
 
-[下载 SHA256SUMS](https://github.com/bookguifan/windows-ai-float-assistant/releases/download/v0.1.0-beta.2/SHA256SUMS) · [查看 Release 说明与已知限制](https://github.com/bookguifan/windows-ai-float-assistant/releases/tag/v0.1.0-beta.2) · [反馈普通使用问题](https://github.com/bookguifan/windows-ai-float-assistant/issues)
+在 Releases 页面选择已发布的版本，从同一条发布记录的 Assets 下载 Windows x64 ZIP 和 `SHA256SUMS`。可下载版本以该页为准。
 
 这是 **Beta 测试版本，不是稳定版**。EXE 未签名，Windows 可能显示来源或 SmartScreen 提示。请先核对下载来源与 SHA256，不建议关闭系统安全防护。
 
 <details>
-<summary>查看 SHA256 校验值与检查命令</summary>
+<summary>如何核对 SHA256</summary>
 
-Windows ZIP：
-
-```text
-B75304160B0D2EA01FF91FF57AA4777359111AD3919FC0AC13B092769ACB1D59
-```
-
-包内 `deepseek-float.exe`：
-
-```text
-26B046FDAB0C39A210F3AF8285CCDFC8470D16BB967A84D96ACE37EE7F4E7754
-```
-
-在下载目录运行 PowerShell：
+在下载目录用 PowerShell 计算哈希，与 `SHA256SUMS` 中对应文件名的值逐一比对。以下以 Beta.3 为例，其他版本请替换 ZIP 文件名。
 
 ```powershell
-Get-FileHash .\windows-ai-float-assistant-v0.1.0-beta.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\windows-ai-float-assistant-v0.1.0-beta.3-windows-x64.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS
 ```
 
 ZIP 内也提供文件校验清单。普通 SHA256 用于核对文件一致性，不能代替代码签名或发布者身份认证。
@@ -55,7 +44,8 @@ ZIP 内也提供文件校验清单。普通 SHA256 用于核对文件一致性�
 | 截图提问 | 框选区域并将图片贴入支持上传的 AI 面板，由用户输入问题后发送 |
 | 截图识字 / 自动 OCR | 从菜单进入识字模式，附件上传确认后自动发送识字请求并回读结果卡 |
 | 独立截图快捷键 | 设置中分别录制“截图提问”和“截图识字”；识字键默认未设置，冲突时保留原键 |
-| 收藏与 Markdown 导出 | 保存回答、搜索收藏、导出 Markdown，并打开导出目录 |
+| 收藏夹 | 收藏划词原文或回答，手动新增 Markdown 笔记，编辑、搜索、筛选、展开长文和导出全文 |
+| 工具条设置 | 独立控制“复制”和“收藏”的显示，下次划词生效 |
 | 配置及收藏备份恢复 | 导出备份，导入时预览并选择合并或覆盖恢复 |
 
 **AI 服务来自你选择的第三方网站**，本项目不提供模型服务，也不承诺所有网站、软件或 Windows 环境兼容。截图上传、消息发送和回答回读可能受网站版本、登录状态及网络影响。
@@ -87,8 +77,7 @@ ZIP 内也提供文件校验清单。普通 SHA256 用于核对文件一致性�
 - 自动划词依赖目标控件和复制快捷键支持；已验证本机记事本 NativeEdit、WPS Writer Ctrl+Insert 和 WPS PDF Ctrl+C，不能据此保证所有软件兼容。
 - [Issue #2：偶发启动异常退出](https://github.com/bookguifan/windows-ai-float-assistant/issues/2)继续开放，根因未彻底定位；本次验收通过不代表已经根治。
 - 第三方 AI 网站可能调整页面或交互，影响输入、图片上传及回答回流。
-- 本次冻结 Release 已完成核心功能、DeepSeek 合成问答、截图/OCR 和退出冒烟；其他 AI 站点、浏览器/编辑器兼容矩阵及多屏不同 DPI 未完整验证。
-- 本次发行从 Tag 对应 main 构建，公开下载与实测文件哈希一致；不承诺不同工具链或环境的逐字节可重复构建。
+- 其他 AI 站点、浏览器和编辑器兼容性及多屏不同 DPI 尚未完整实测。历史版本的验证范围见 [Beta.2 已知限制](deepseek-float/docs/beta2-known-issues.md)。
 - EXE 未签名；私密漏洞报告渠道尚未建立或完成验证，见[安全政策](SECURITY.md)。
 
 ## 本地开发与构建

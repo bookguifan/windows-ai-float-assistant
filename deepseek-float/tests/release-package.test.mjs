@@ -26,13 +26,16 @@ function fixture(t) {
   const output = path.join(root, 'release');
   fs.mkdirSync(output);
   fs.writeFileSync(path.join(output, 'old.pdb'), 'must never ship');
-  return { materials, binary, output, releaseNotes };
+  return { materials, binary, output, releaseNotes, version: '0.1.0-beta.3' };
 }
 
 test('package preserves indexed license bytes and hashes the final EXE and ZIP; unlisted files stay out', (t) => {
   const options = fixture(t);
   const result = assembleRelease(options);
   const zip = fs.readFileSync(result.zip);
+  assert.equal(path.basename(result.zip), `windows-ai-float-assistant-v${options.version}-windows-x64.zip`);
+  assert.equal(fs.readFileSync(path.join(options.output, 'SHA256SUMS'), 'utf8'),
+    `${sha(zip).toUpperCase()}  ${path.basename(result.zip)}\n${sha('fixture executable').toUpperCase()}  deepseek-float.exe\n`);
   assert.equal(fs.readFileSync(path.join(options.output, 'HASH.txt'), 'utf8').trim(), sha('fixture executable').toUpperCase());
   assert.equal(fs.readFileSync(result.zip + '.sha256', 'utf8').trim(), `${sha(zip).toUpperCase()}  ${path.basename(result.zip)}`);
   const unpacked = path.join(options.output, 'unpacked');
@@ -51,6 +54,10 @@ test('package preserves indexed license bytes and hashes the final EXE and ZIP; 
   assert.ok(!fs.existsSync(path.join(unpacked, 'secret.token')));
   assert.ok(!fs.existsSync(path.join(unpacked, 'old.pdb')));
   assert.match(fs.readFileSync(path.join(unpacked, 'CHECKSUMS.csv'), 'utf8'), /deepseek-float\.exe,/);
+});
+
+test('release version cannot redirect ZIP output', (t) => {
+  assert.throws(() => assembleRelease({ ...fixture(t), version: '0.1.0-beta.3/../../outside' }), /Invalid release version/);
 });
 
 test('tampered license material fails before producing a distributable ZIP', (t) => {
