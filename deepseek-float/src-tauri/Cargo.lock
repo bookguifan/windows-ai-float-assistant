@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-float"
-version = "0.1.0"
+version = "0.1.0-beta.3"
 dependencies = [
  "indexmap 1.9.3",
  "log",
