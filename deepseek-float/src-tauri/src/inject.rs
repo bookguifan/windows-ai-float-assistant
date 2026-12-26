@@ -45,7 +45,7 @@ fn uncertain(panel: &WebviewWindow, token: crate::workflow::Token) {
     );
 }
 /// 包括 eval 回调丢失的情况：截止后仅观察，禁止继续提交。
-pub fn inject_and_send_async(panel: WebviewWindow, text: String) {
+pub fn inject_and_send_async(panel: WebviewWindow, text: String) -> crate::workflow::Token {
     let token = crate::workflow::begin(panel.app_handle());
     crate::readback::remember_send(text.clone(), token);
     let deadline = std::time::SystemTime::now()
@@ -61,9 +61,10 @@ pub fn inject_and_send_async(panel: WebviewWindow, text: String) {
         }
     });
     fill_with_retry(panel, text, 0, token, deadline);
+    token
 }
 fn send_guard(token: crate::workflow::Token, deadline: u64, js: &str) -> String {
-    crate::workflow::guarded(
+    crate::workflow::panel_guarded(
         token,
         &format!("(function(){{if(Date.now()>={deadline})return 'expired';return ({js});}})()"),
     )
@@ -154,7 +155,7 @@ fn verify_sent(panel: WebviewWindow, text: String, token: crate::workflow::Token
             let js=format!("(function(){{try{{return window.__DSFLOAT__?window.__DSFLOAT__.sendEvidence({}):'unknown';}}catch(e){{return 'unknown';}}}})()",js_string(&text));
             let (tx, rx) = std::sync::mpsc::channel();
             if panel
-                .eval_with_callback(crate::workflow::guarded(token, &js), move |raw| {
+                .eval_with_callback(crate::workflow::panel_guarded(token, &js), move |raw| {
                     let _ = tx.send(parse_js_string(&raw));
                 })
                 .is_err()

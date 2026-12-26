@@ -23,7 +23,7 @@ use crate::result::{show, AnchorRect, CardView, TurnMode};
 /// ★ R15-C1：面板未登录时的**可执行提示**（替代 60s 静默超时）。
 ///
 /// 措辞刻意给出「下一步做什么」+「只需做一次」，而不是「获取失败」这类无行动信息。
-pub(crate) const LOGIN_NOTICE_TEXT: &str = "面板还没有登录 DeepSeek，所以这次提问拿不到回答。\n\n\
+pub(crate) const LOGIN_NOTICE_TEXT: &str = "面板停在当前站点的登录页，暂时无法读取回答。\n\n\
      请先打开面板并登录（登录态会被记住，只需一次），然后再划词 / 截图。";
 
 /// ★ 自适应早退（无进展 ≥ `NO_PROGRESS_TIMEOUT_MS`）时的**可执行提示**（替代 60s 静默超时）。
@@ -52,7 +52,7 @@ pub(crate) fn deliver_login_notice(
 ) {
     let token = opts.request;
     warn(&format!(
-        "[{}] 面板停在登录页（未登录 DeepSeek）⇒ 提前结束回读并提示用户（{} 次采样 / {}ms）",
+        "[{}] 面板停在登录页，提前结束回读并提示用户（{} 次采样 / {}ms）",
         opts.tag, samples, elapsed_ms
     ));
     // R5：置位「登录失效」告警，`deliver` 会把 `session_expired` 并入结果卡（供前端可重启的提示）。
@@ -69,7 +69,7 @@ pub(crate) fn deliver_login_notice(
             tag: opts.tag.clone(),
             source: "需要登录".to_string(),
             thinking: String::new(),
-            title: "请先登录 DeepSeek".to_string(),
+            title: "请先登录当前站点".to_string(),
             quote: opts.quote.clone(),
         },
         anchor,
@@ -220,13 +220,14 @@ pub fn begin_watch_diagnostic(app: &AppHandle) {
     log(&format!(
         "[diagnostic] 本轮探针（唯一化，杜绝「读到上一轮」）：{probe}"
     ));
-    inject_and_send_async(panel, probe.clone());
+    let request = inject_and_send_async(panel, probe.clone());
     begin_watch(
         app,
         probe,
         // 诊断入口没有真实选区锚点 → 卡片退回「当前光标位置」兜底（足以验证 W-V6/W-V7/W-V8）。
         None,
         WatchOpts {
+            request,
             tag: "diagnostic".to_string(),
             source: "回读诊断".to_string(),
             title: "回读诊断".to_string(),

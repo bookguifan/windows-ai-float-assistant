@@ -501,12 +501,13 @@ fn wait_attachment(
 /// 截图识字：发送固定的转录提示词，并把 DeepSeek 的转录结果回读到**结果卡**。
 fn send_ocr_prompt(app: &AppHandle) -> Result<(), String> {
     let panel = crate::ensure_panel_loaded(app).ok_or_else(|| "面板窗口未建立".to_string())?;
-    crate::inject::inject_and_send_async(panel, OCR_PROMPT.to_string());
+    let request = crate::inject::inject_and_send_async(panel, OCR_PROMPT.to_string());
     crate::readback::begin_watch(
         app,
         OCR_PROMPT.to_string(),
         None,
         crate::readback::WatchOpts {
+            request,
             tag: "shot-ocr".to_string(),
             source: "截图识字".to_string(),
             title: "图中文字".to_string(),

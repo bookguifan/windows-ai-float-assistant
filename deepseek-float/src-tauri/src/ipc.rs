@@ -213,6 +213,9 @@ pub fn popup_action(
     })?;
     crate::diag::log("[selection-action] IPC accepted");
     crate::selection_trace::event("ipc-action", Some(ticket), "received");
+    if preset == "favorite-selection" {
+        return crate::popup::favorite_selection(&app, ticket);
+    }
     crate::popup::on_action(&app, &preset, ticket);
     Ok(())
 }
@@ -335,6 +338,31 @@ pub fn config_set_privileged(enable: bool) -> bool {
         c.privileged_capture = enable;
     })
     .is_ok()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolbarAction {
+    Copy,
+    Favorite,
+}
+
+/// 仅保存一个动作的显示偏好，避免两个开关或球位置并发保存时丢失更新。
+#[tauri::command]
+pub fn config_set_toolbar_action(
+    window: tauri::WebviewWindow,
+    action: ToolbarAction,
+    visible: bool,
+) -> Result<bool, String> {
+    let url = window.url().map_err(|_| "设置窗口地址不可用")?;
+    if !crate::selection::local_document_page(window.label(), &url, "settings") {
+        return Err("只能从本地设置窗口修改工具条".into());
+    }
+    crate::config::try_update(|c| match action {
+        ToolbarAction::Copy => c.toolbar_copy_visible = visible,
+        ToolbarAction::Favorite => c.toolbar_favorite_visible = visible,
+    })?;
+    Ok(visible)
 }
 
 /// 保留旧命令兼容；首版公开构建拒绝开启，只允许持久化关闭。
@@ -554,6 +582,20 @@ pub fn result_resize(app: AppHandle, height: f64) {
     crate::result::resize(&app, height);
 }
 
+#[tauri::command]
+pub fn favorites_set_view(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    active: bool,
+    expanded: bool,
+) -> Result<(), String> {
+    let url = window.url().map_err(|_| "收藏窗口地址不可用")?;
+    if !crate::selection::local_document_page(window.label(), &url, "result") {
+        return Err("只能从本地收藏窗口调整阅读尺寸".into());
+    }
+    crate::result::favorites_set_view(&app, active, expanded)
+}
+
 /// 结果卡：开新会话（右上角「开新会话」图标）—— 清空卡片会话，并让面板开启 DeepSeek 新对话。
 ///
 /// ★ R8-④：面板窗不回调 Tauri（约束 G5），故「开新会话」只能由 Rust 侧 `panel.eval` 触发
@@ -737,8 +779,33 @@ pub fn favorites_list() -> Result<Vec<crate::favorites::Favorite>, String> {
     crate::favorites::list()
 }
 #[tauri::command]
+pub fn favorites_create(
+    window: tauri::WebviewWindow,
+    title: String,
+    content: String,
+) -> Result<crate::favorites::Favorite, String> {
+    let url = window.url().map_err(|_| "收藏窗口地址不可用")?;
+    if !crate::selection::local_document_page(window.label(), &url, "result") {
+        return Err("只能从本地收藏窗口手动新增".into());
+    }
+    crate::favorites::create_manual(title, content)
+}
+#[tauri::command]
 pub fn favorites_delete(id: u64) -> Result<(), String> {
     crate::favorites::delete(id)
+}
+#[tauri::command]
+pub fn favorites_update(
+    window: tauri::WebviewWindow,
+    expected: crate::favorites::Favorite,
+    title: String,
+    content: String,
+) -> Result<crate::favorites::Favorite, String> {
+    let url = window.url().map_err(|_| "收藏窗口地址不可用")?;
+    if !crate::selection::local_document_page(window.label(), &url, "result") {
+        return Err("只能从本地收藏窗口编辑收藏".into());
+    }
+    crate::favorites::update(expected, title, content)
 }
 #[tauri::command]
 pub fn favorites_export(id: u64) -> Result<String, String> {

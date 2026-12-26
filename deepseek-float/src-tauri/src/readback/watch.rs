@@ -303,7 +303,7 @@ impl ResumeCtx {
     }
 }
 pub fn remember_send(prompt: String, token: crate::workflow::Token) {
-    remember_resume(ResumeCtx::for_send(prompt, token));
+    let _ = remember_resume(ResumeCtx::for_send(prompt, token));
 }
 pub fn retry_prompt(token: crate::workflow::Token) -> Option<String> {
     RESUME.lock().ok().and_then(|g| {
@@ -325,10 +325,13 @@ pub fn cancel() {
 }
 
 /// 记录本轮可恢复参数（每次 `begin_watch` 开跑前调用）。
-fn remember_resume(ctx: ResumeCtx) {
-    if let Ok(mut g) = RESUME.lock() {
-        *g = Some(ctx);
+fn remember_resume(ctx: ResumeCtx) -> Option<u64> {
+    let mut slot = RESUME.lock().ok()?;
+    if !crate::workflow::active(ctx.token) {
+        return None;
     }
+    *slot = Some(ctx);
+    Some(WATCH_GEN.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
 /// 「继续读取」：重放最近一次被超时降级中断的回读。
@@ -407,8 +410,10 @@ pub fn begin_watch(
     anchor: Option<AnchorRect>,
     mut opts: WatchOpts,
 ) {
-    let token = crate::workflow::current();
-    opts.request = token;
+    let token = opts.request;
+    if !crate::workflow::active(token) {
+        return;
+    }
     let Some(panel) = app.get_webview_window("panel") else {
         crate::workflow::update(
             app,
@@ -446,14 +451,15 @@ pub fn begin_watch(
         opts.turn = TurnMode::Update;
     }
     crate::result::bind_request(app, token);
-    let gen = WATCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     // ★ 方案 A：本轮参数作为「继续读取」恢复点（prompt 定位容器必需；anchor 决定续读后卡片落点）。
-    remember_resume(ResumeCtx {
+    let Some(gen) = remember_resume(ResumeCtx {
         token,
         prompt: prompt.clone(),
         anchor,
         opts: opts.clone(),
-    });
+    }) else {
+        return;
+    };
     log(&format!(
         "[{}] 开始回读（间隔 {POLL_INTERVAL_MS}ms · 静默 {quiet}ms × {stable} 次 · 最短 {min} · 超时 {timeout}ms）",
         opts.tag,
@@ -661,10 +667,6 @@ fn watch_loop(
                     crate::workflow::status(token),
                     crate::workflow::SendStatus::Uncertain(_)
                 ) {
-                    if !snap.request_bound {
-                        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-                        continue;
-                    }
                     crate::workflow::update(&app, token, crate::workflow::SendStatus::Reading);
                 }
                 samples += 1;
@@ -984,7 +986,7 @@ fn poll_once_guarded(
     let js = format!(
         "(function(){{try{{if(!window.__DSFLOAT__||!window.__DSFLOAT__.snapshotConversation)return {{ok:false,error:'未注入'}};return window.__DSFLOAT__.snapshotConversation({lit},{want_dump});}}catch(e){{return {{ok:false,error:String((e&&e.message)||e)}};}}}})()"
     );
-    let js = crate::workflow::guarded(token, &js);
+    let js = crate::workflow::panel_guarded(token, &js);
     app.run_on_main_thread(move || {
         if !crate::workflow::active(token) {
             return;
@@ -1006,7 +1008,15 @@ fn poll_once_guarded(
     if raw.trim().is_empty() {
         return Err("脚本未执行或页面未加载完成".to_string());
     }
-    let snap = parse_snapshot(&raw)?;
+    parse_bound_snapshot(&raw)
+}
+
+fn parse_bound_snapshot(raw: &str) -> Result<Snapshot, String> {
+    let snap = parse_snapshot(raw)?;
+    // 页面重载会丢失本轮绑定，即使发送已确认也不能回读其他会话。
+    if !snap.request_bound {
+        return Err("当前页面尚未绑定本轮问题".into());
+    }
     // ★ 注入脚本版本探针（每次新代回读最多打一次）：确认新分块逻辑（splitV）已真正运行。页内没传
     //   splitV（=0）说明仍是旧脚本 —— 那正是「重启后修复看似无效」的常见原因（WebView 会话被复用）。
     let sv = snap.split_v;
@@ -1035,7 +1045,7 @@ pub fn retry_send(app: &AppHandle, request: u64) -> String {
     if !crate::workflow::claim_retry(token) {
         return "busy".into();
     }
-    crate::inject::inject_and_send_async(panel, ctx.prompt.clone());
+    ctx.opts.request = crate::inject::inject_and_send_async(panel, ctx.prompt.clone());
     ctx.opts.turn = TurnMode::Update;
     begin_watch(app, ctx.prompt, ctx.anchor, ctx.opts);
     "ok".into()
@@ -1044,6 +1054,24 @@ pub fn retry_send(app: &AppHandle, request: u64) -> String {
 #[cfg(test)]
 mod retry_context_tests {
     use super::*;
+    #[test]
+    fn unbound_snapshots_cannot_deliver_answers_after_page_reload() {
+        assert!(parse_bound_snapshot(r#"{"ok":true,"texts":["old"],"done":true}"#).is_err());
+        assert!(parse_bound_snapshot(r#"{"ok":true,"requestBound":false}"#).is_err());
+        assert!(parse_bound_snapshot(r#"{"ok":true,"requestBound":true}"#).is_ok());
+    }
+
+    #[test]
+    fn a_late_send_cannot_replace_the_active_retry_prompt() {
+        let current = crate::workflow::current();
+        let inactive = crate::workflow::Token(current.0.wrapping_sub(1));
+        remember_send("本轮".into(), current);
+        remember_send("过期".into(), inactive);
+        let retained = retry_prompt(current);
+        RESUME.lock().unwrap().take();
+        assert_eq!(retained.as_deref(), Some("本轮"));
+    }
+
     #[test]
     fn send_retry_retains_the_full_prompt_and_request_identity() {
         let prompt = "完整提示词\n".repeat(5000);

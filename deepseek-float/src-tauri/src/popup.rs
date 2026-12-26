@@ -32,9 +32,9 @@ use windows::Win32::{
 };
 
 pub const POPUP_LABEL: &str = "popup";
-/// 首行最多常驻的提示词数量（**复制 + ≤4 项提示词 = 共 5 个按钮**）；
-/// 第 5 项起并入「⋮ 更多」浮层。顺序 = 设置里 prompts.json 的列表顺序（用户可排序）。
-const INLINE_MAX: usize = 4;
+/// 首行常驻复制、收藏和最多三项提示词，其余并入「⋮ 更多」浮层。
+/// 顺序 = 设置里 prompts.json 的列表顺序（用户可排序）。
+const INLINE_MAX: usize = 3;
 /// 「⋮ 更多」浮层：每行逻辑高度（行按钮 30 + 间距 2）。
 const FLY_ROW_H: f64 = 32.0;
 /// 浮层单屏最多显示行数（超出则容器内纵向滚动，避免高度失控顶出屏幕）。
@@ -74,6 +74,8 @@ static PENDING_SESSION: Mutex<crate::selection::ToolbarSelection> =
     Mutex::new(crate::selection::ToolbarSelection::empty());
 static POPUP_PAGE: Mutex<crate::selection::PopupPageState> =
     Mutex::new(crate::selection::PopupPageState::empty());
+// 与准备阶段推给前端的按钮保持一致；设置保存只影响下一次划词。
+static PREPARED_TOOLBAR: Mutex<Option<(u64, f64, usize)>> = Mutex::new(None);
 static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 工具条当前是否可见（供 mousehook 判断「点击是否落在工具条外」以自动隐藏）。
 static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -353,11 +355,19 @@ const BAR_PAD: f64 = 8.0;
 const BTN_GAP: f64 = 2.0;
 const WIDTH_MARGIN: f64 = 8.0;
 
-/// 工具条总宽：复制 + **首行内置提示词** + ⋯。自定义并入「⋮ 更多」浮层，不参与宽度估算，
+/// 工具条总宽：显示的固定动作 + **首行提示词** + ⋯。溢出项并入「⋮ 更多」浮层，不参与宽度估算，
 /// 因此首行宽度稳定（不会随自定义数量增长）。clamp 到 [MIN_W, MAX_W]。
-fn toolbar_width(labels: impl Iterator<Item = String>) -> f64 {
-    let mut w = BAR_PAD + COPY_PX;
-    let mut n = 1.0; // copy 按钮
+fn toolbar_width(labels: impl Iterator<Item = String>, copy: bool, favorite: bool) -> f64 {
+    let mut w = BAR_PAD;
+    let mut n = 0.0;
+    if copy {
+        w += COPY_PX;
+        n += 1.0;
+    }
+    if favorite {
+        w += button_px("收藏");
+        n += 1.0;
+    }
     for label in labels {
         w += button_px(&label);
         n += 1.0;
@@ -383,18 +393,40 @@ pub fn show_at_cursor(app: &AppHandle) {
     let prompts = crate::prompts::load(app);
     let visible: Vec<_> = prompts.into_iter().filter(|p| !p.hidden).collect();
     let list_json = serde_json::to_string(&visible).unwrap_or_else(|_| "[]".into());
-    let page_step = POPUP_PAGE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .request(ticket);
+    let config = crate::config::load();
+    let preferences = serde_json::json!({
+        "toolbar_copy_visible": config.toolbar_copy_visible,
+        "toolbar_favorite_visible": config.toolbar_favorite_visible,
+    });
+    let (page_step, layout) = {
+        let mut page = POPUP_PAGE.lock().unwrap_or_else(|p| p.into_inner());
+        let step = page.request(ticket);
+        let mut layout = PREPARED_TOOLBAR.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(step, crate::selection::PopupPageStep::Prepare) {
+            *layout = Some((
+                ticket,
+                toolbar_width(
+                    visible.iter().take(INLINE_MAX).map(|p| p.label.clone()),
+                    config.toolbar_copy_visible,
+                    config.toolbar_favorite_visible,
+                ),
+                visible.len().min(INLINE_MAX)
+                    + 1
+                    + usize::from(config.toolbar_copy_visible)
+                    + usize::from(config.toolbar_favorite_visible),
+            ));
+        }
+        (step, layout.filter(|(prepared, _, _)| *prepared == ticket))
+    };
     match page_step {
         crate::selection::PopupPageStep::Wait => return,
         crate::selection::PopupPageStep::Prepare => {
             let _ = win
                 .eval(format!(
-                    "if(window.__dsfPrepareSelection)window.__dsfPrepareSelection({},{});",
+                    "if(window.__dsfPrepareSelection)window.__dsfPrepareSelection({},{},{});",
                     serde_json::json!(ticket),
-                    list_json
+                    list_json,
+                    preferences
                 ))
                 .map_err(|e| {
                     POPUP_PAGE
@@ -413,8 +445,10 @@ pub fn show_at_cursor(app: &AppHandle) {
         crate::selection_trace::enabled()
     ));
 
-    // 按首行前 ≤4 项（复制之后的提示词）估算宽度；第 5 项起进浮层，不占首行宽。
-    let logical_w = toolbar_width(visible.iter().take(INLINE_MAX).map(|p| p.label.clone()));
+    // 使用前端已确认的同一布局，避免准备期间保存设置造成宽度与按钮不符。
+    let Some((_, logical_w, button_count)) = layout else {
+        return;
+    };
     let logical_h = POPUP_LOGICAL_H;
     if let Err(e) = win.set_size(LogicalSize::new(logical_w, logical_h)) {
         crate::diag::log(&format!(
@@ -535,8 +569,7 @@ pub fn show_at_cursor(app: &AppHandle) {
     POPUP_VISIBLE.store(true, Ordering::SeqCst);
     crate::diag::log(&format!(
         "popup 已 show（宽 {} 逻辑像素，首行 {} 个按钮，位于 ({x},{y}) scale={scale}）",
-        logical_w,
-        visible.len().min(INLINE_MAX) + 2
+        logical_w, button_count
     ));
     arm_auto_close(app, POPUP_TIMEOUT_MS);
 }
@@ -925,15 +958,33 @@ fn selection_with_policy(
     }
 }
 
-/// 工具条上按钮被点击（`popup-action` 事件）的统一入口。
-///
-/// preset_name 的合法取值（与 `poc/popup.html` 的 `data-preset` 一一对应）：
-///   - `copy`：特殊动作，写回剪贴板；
-///   - `open-settings`：打开设置窗口；
-///   - 其余：统一提示词列表里的 id（内置 explain/translate/summarize/ask 与自定义 custom_*），
-///     查 prompts 后 compose_custom + 注入面板。
-///
-/// 硬约束：绝不发送空内容。
+/// 收藏只消费现有已校验选区，不执行复制或 AI 请求。
+pub fn favorite_selection(app: &AppHandle, ticket: u64) -> Result<(), String> {
+    let show_generation = SHOW_GEN.load(Ordering::SeqCst);
+    let session = take_pending_action(ticket, true)
+        .and_then(|a| {
+            a.into_session(
+                crate::selection_runtime::generation(),
+                crate::selection_runtime::now_ms(),
+            )
+        })
+        .ok_or("选区已失效，请重新划词后收藏")?;
+    crate::favorites::save_selection(session.raw, "划词".into())?;
+    crate::result::refresh_favorites(app);
+    // Reuse the existing dismiss timer; a replacement selection advances SHOW_GEN.
+    if let Ok(sender) = AUTO_CLOSE_TX.lock() {
+        if let Some(sender) = sender.as_ref() {
+            let _ = sender.send(ArmMsg {
+                generation: show_generation,
+                deadline: Instant::now() + Duration::from_millis(850),
+                ticket: Some(ticket),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 工具条动作：复制、菜单或提示词；收藏由 IPC 分派至 favorite_selection。
 pub fn on_action(app: &AppHandle, preset_name: &str, ticket: u64) {
     if preset_name == "close-more" {
         if take_pending_action(ticket, false).is_some() {
@@ -1088,7 +1139,7 @@ fn send_prompt(
         let _ = panel.unminimize();
         crate::diag::log("send_prompt(结果卡): 面板此前最小化，已先 unminimize 以保注入成功");
     }
-    inject::inject_and_send_async(panel, prompt.clone());
+    let request = inject::inject_and_send_async(panel, prompt.clone());
     crate::diag::log(
         "send_prompt: **不弹面板**（交付方式=结果卡）；若日志随后出现「没找到输入框」，说明本轮尚未加载 DeepSeek，请先展开一次面板完成登录",
     );
@@ -1100,6 +1151,7 @@ fn send_prompt(
         prompt,
         anchor,
         crate::readback::WatchOpts {
+            request,
             tag: "popup".to_string(),
             source: format!("划词 · {label}"),
             title: format!("这里是我的{label}"),
@@ -1271,8 +1323,31 @@ mod tests {
     #[test]
     fn toolbar_width_estimation_is_clamped() {
         // 工具条宽度估算仍在 [MIN_W, MAX_W] 区间（回归：抽函数不应影响该口径）。
-        assert_eq!(toolbar_width(std::iter::empty()), MIN_W);
+        assert_eq!(toolbar_width(std::iter::empty(), true, true), MIN_W);
         let many = (0..40).map(|i| format!("提示词{i}")).collect::<Vec<_>>();
-        assert_eq!(toolbar_width(many.into_iter()), MAX_W);
+        assert_eq!(toolbar_width(many.into_iter(), true, true), MAX_W);
+    }
+
+    #[test]
+    fn toolbar_width_excludes_hidden_actions_but_keeps_menu_space() {
+        let labels = || ["解释文字".into(), "面试回答".into(), "翻译选区".into()].into_iter();
+        let both = toolbar_width(labels(), true, true);
+        assert_eq!(
+            both - toolbar_width(labels(), false, true),
+            COPY_PX + BTN_GAP
+        );
+        assert_eq!(
+            both - toolbar_width(labels(), true, false),
+            button_px("收藏") + BTN_GAP
+        );
+        assert_eq!(
+            both - toolbar_width(labels(), false, false),
+            COPY_PX + button_px("收藏") + 2.0 * BTN_GAP
+        );
+        for copy in [false, true] {
+            for favorite in [false, true] {
+                assert_eq!(toolbar_width(std::iter::empty(), copy, favorite), MIN_W);
+            }
+        }
     }
 }

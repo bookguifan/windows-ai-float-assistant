@@ -22,6 +22,58 @@ function page(handler = () => undefined) {
   return {w:dom.window,d,calls,close:()=>dom.window.close()};
 }
 
+test('toolbar preferences default visible and preserve separately hidden buttons', async () => {
+  for (const cfg of [{}, {toolbar_copy_visible:false, toolbar_favorite_visible:true}]) {
+    const p = page(c => c === 'config_get' ? Promise.resolve(cfg) : undefined);
+    try {
+      await tick();
+      for (const key of ['toolbar_copy_visible','toolbar_favorite_visible']) {
+        const toggle = p.d.querySelector('[data-key="'+key+'"]');
+        assert.ok(toggle, 'toolbar visibility has its own setting');
+        assert.equal(toggle.checked, cfg[key] !== false);
+        assert.equal(toggle.disabled, false);
+      }
+    } finally { p.close(); }
+  }
+});
+
+test('toolbar save serializes each toggle, rejects stale loads and rolls back disk failures', async () => {
+  let finish, stale;
+  let reads = 0;
+  const p = page(c => c === 'config_get' ? (++reads === 1 ? Promise.resolve({}) : new Promise(r => stale=r)) :
+    c === 'config_set_toolbar_action' ? new Promise((resolve,reject) => finish={resolve,reject}) : undefined);
+  try {
+    await tick();
+    const toggle = p.d.querySelector('[data-key="toolbar_copy_visible"]');
+    assert.ok(toggle);
+    p.w.__dsfSettingsInit({prompts:initial});
+    toggle.checked=false; toggle.dispatchEvent(new p.w.Event('change'));
+    assert.equal(toggle.disabled,true);
+    assert.deepEqual(JSON.parse(JSON.stringify(p.calls.find(c=>c.command==='config_set_toolbar_action').args)), {action:'copy',visible:false});
+    finish.resolve(false); await tick();
+    stale({toolbar_copy_visible:true}); await tick();
+    assert.equal(toggle.checked,false,'an older config read cannot undo a saved choice');
+    assert.equal(toggle.disabled,false);
+    toggle.checked=true; toggle.dispatchEvent(new p.w.Event('change'));
+    finish.reject('磁盘写入失败'); await tick();
+    assert.equal(toggle.checked,false);
+    assert.equal(toggle.disabled,false);
+    assert.match(p.d.getElementById('toolbar-actions-status').textContent,/保存失败.*磁盘写入失败/);
+  } finally { p.close(); }
+});
+
+test('toolbar preferences cannot be saved before config loads or after a failed initial read', async () => {
+  const p = page(c => c === 'config_get' ? Promise.reject('读取失败') : undefined);
+  try {
+    await tick();
+    for (const key of ['toolbar_copy_visible','toolbar_favorite_visible']) {
+      const toggle=p.d.querySelector('[data-key="'+key+'"]'); assert.ok(toggle);
+      assert.equal(toggle.disabled,true);
+    }
+    assert.match(p.d.getElementById('toolbar-actions-status').textContent,/读取失败/);
+  } finally { p.close(); }
+});
+
 test('OCR hotkey recording saves independently of the existing screenshot question hotkey', async () => {
   const p = page((c,a) => c === 'config_get' ? Promise.resolve({hotkey:'Ctrl+Alt+2'}) :
     c === 'hotkey_status' ? Promise.resolve('Ctrl+Alt+2') :

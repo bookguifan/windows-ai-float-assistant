@@ -29,6 +29,11 @@ pub struct AppConfig {
     /// 智能划词增强（UIA / 标准 Unicode Edit），缺字段默认开启；保留显式关闭。
     #[serde(default = "default_smart_selection")]
     pub privileged_capture: bool,
+    /// 工具条固定动作的显示偏好；旧配置默认显示。
+    #[serde(default = "default_toolbar_visibility")]
+    pub toolbar_copy_visible: bool,
+    #[serde(default = "default_toolbar_visibility")]
+    pub toolbar_favorite_visible: bool,
     /// 兼容旧版自动复制设置；永远不能授权新的本次运行剪贴板确认。
     #[serde(default, deserialize_with = "deserialize_clipboard_fallback")]
     pub clipboard_fallback_enabled: bool,
@@ -60,6 +65,10 @@ fn default_smart_selection() -> bool {
     true
 }
 
+fn default_toolbar_visibility() -> bool {
+    true
+}
+
 fn deserialize_clipboard_fallback<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<bool, D::Error> {
@@ -85,6 +94,8 @@ impl Default for AppConfig {
             autostart: false,
             hide_on_fullscreen: false,
             privileged_capture: default_smart_selection(),
+            toolbar_copy_visible: true,
+            toolbar_favorite_visible: true,
             clipboard_fallback_enabled: false,
             hotkey: default_hotkey(),
             ocr_hotkey: None,
@@ -121,16 +132,16 @@ pub fn host_of(u: &str) -> String {
     host.to_ascii_lowercase()
 }
 
-/// URL 是否表示面板停在**登录页**（路径含 `sign_in` 登录段）。
-///
-/// 与 `host_of` 同口径、成为唯一判定源：`lib::panel_state` 与 `readback::url_needs_login`
-/// 都调它，杜绝同一语义两处实现分叉（审核 P2）。刻意按**路径段**匹配而非裸
-/// `contains('/sign_in')`：先去掉 query/fragment，再按 `/` 切段 —— query/fragment 里恰好
-/// 含 `sign_in` 时不会误判（审核 P2 关注点：`/sign_in` 误掐正常提问），而 `/sign_in`、
-/// `/app/sign_in`、`/sign_in/` 等真实登录路径都能命中。
+/// 与 workflow::panel_guarded 使用相同的登录路径段，忽略查询参数和片段。
 pub fn url_is_sign_in(u: &str) -> bool {
-    let no_qf = u.split(['?', '#']).next().unwrap_or(u);
-    no_qf.split('/').any(|seg| seg == "sign_in")
+    tauri::Url::parse(u).is_ok_and(|url| {
+        url.path().split('/').any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "login" | "log-in" | "signin" | "sign_in" | "sign-in"
+            )
+        })
+    })
 }
 
 /// ★ 面板网址合法性校验（注入防护的安全网关）。
@@ -320,6 +331,35 @@ mod tests {
         assert!(AppConfig::default().ocr_hotkey.is_none());
     }
     #[test]
+    fn toolbar_visibility_defaults_on_and_preserves_hidden_choices_after_restart() {
+        for cfg in [AppConfig::default(), serde_json::from_str("{}").unwrap()] {
+            let json = serde_json::to_value(cfg).unwrap();
+            assert_eq!(json["toolbar_copy_visible"], true);
+            assert_eq!(json["toolbar_favorite_visible"], true);
+        }
+        let dir = std::env::temp_dir().join(format!("dsfloat-toolbar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        for copy in [false, true] {
+            for favorite in [false, true] {
+                let mut cfg: AppConfig = serde_json::from_value(serde_json::json!({
+                    "toolbar_copy_visible":copy, "toolbar_favorite_visible":favorite,
+                    "ball_x":321, "ocr_hotkey":"Ctrl+Alt+3"
+                }))
+                .unwrap();
+                commit_at(&mut cfg, &path, |_| {}).unwrap();
+                let fresh: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(fresh["toolbar_copy_visible"], copy);
+                assert_eq!(fresh["toolbar_favorite_visible"], favorite);
+                assert_eq!(fresh["ball_x"], 321);
+                assert_eq!(fresh["ocr_hotkey"], "Ctrl+Alt+3");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn smart_selection_defaults_on_but_preserves_explicit_choices_and_restart() {
         assert!(AppConfig::default().privileged_capture);
         assert!(
@@ -463,6 +503,19 @@ mod tests {
     fn host_of_handles_ipv6_literal() {
         assert_eq!(host_of("http://[::1]:8080/"), "::1");
         assert_eq!(host_of("https://[2001:db8::1]/"), "2001:db8::1");
+    }
+
+    #[test]
+    fn login_paths_match_the_panel_send_guard_across_sites() {
+        for route in ["login", "log-in", "signin", "sign_in", "sign-in", "SignIn"] {
+            assert!(url_is_sign_in(&format!(
+                "https://example.org/auth/{route}/"
+            )));
+        }
+        assert!(!url_is_sign_in(
+            "https://example.org/c/login-help?next=/login"
+        ));
+        assert!(!url_is_sign_in("https://example.org/c/1#/signin"));
     }
 
     #[test]

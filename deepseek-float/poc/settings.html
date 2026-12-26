@@ -172,6 +172,15 @@ input.url-box { width: 100%; box-sizing: border-box; }
             <div class="meta"><span class="t-label">复制快捷键</span><span class="t-hint">更换快捷键需重新确认；取消后回退关闭，不会自动尝试另一种快捷键。</span></div>
             <select id="safe-copy-shortcut" class="copy-shortcut-select" aria-label="复制快捷键" hidden disabled><option value="ctrl-insert">Ctrl+Insert（默认）</option><option value="ctrl-c">Ctrl+C</option></select>
           </div>
+          <div class="toggle-row">
+            <div class="meta"><span class="t-label">显示复制按钮</span><span class="t-hint">在划词工具条显示“复制”，保存后下次划词生效。</span></div>
+            <label class="switch"><input type="checkbox" data-key="toolbar_copy_visible" aria-label="显示复制按钮" checked disabled /><span class="slider"></span></label>
+          </div>
+          <div class="toggle-row">
+            <div class="meta"><span class="t-label">显示收藏按钮</span><span class="t-hint">在划词工具条显示“收藏”；隐藏后仍可通过结果卡和收藏夹保存内容。</span></div>
+            <label class="switch"><input type="checkbox" data-key="toolbar_favorite_visible" aria-label="显示收藏按钮" checked disabled /><span class="slider"></span></label>
+          </div>
+          <div class="t-hint" id="toolbar-actions-status" role="status" aria-live="polite">正在读取工具条设置…</div>
           <div class="toggle-row shortcut-row">
             <div class="meta">
               <span class="t-label">截图提问快捷键</span>
@@ -842,11 +851,37 @@ input.url-box { width: 100%; box-sizing: border-box; }
           hint.style.color = "#b45309";
         }
       }
+      const toolbarKeys = ['toolbar_copy_visible', 'toolbar_favorite_visible'];
+      const toolbarActions = ['copy', 'favorite'];
+      const toolbarState = toolbarKeys.map(() => ({loaded:false, saving:false, revision:0, value:true}));
+      toolbarKeys.forEach((key, index) => {
+        const el = document.querySelector('[data-key="'+key+'"]');
+        el.addEventListener('change', async () => {
+          const state = toolbarState[index];
+          if (!state.loaded || state.saving || el.disabled) return;
+          const previous = state.value, visible = el.checked;
+          const status = document.getElementById('toolbar-actions-status');
+          ++state.revision; state.saving=true; el.disabled=true;
+          status.textContent='正在保存工具条设置…';
+          try {
+            const saved = await tauri.core.invoke('config_set_toolbar_action', {action:toolbarActions[index], visible});
+            if (saved !== visible) throw new Error('保存结果与请求不一致');
+            state.value=saved; el.checked=saved;
+            status.textContent='已保存，下次划词生效；“⋯ → 设置”始终保留。';
+          } catch (error) {
+            el.checked=previous;
+            status.textContent='工具条设置保存失败：'+String(error);
+          } finally {
+            ++state.revision; state.saving=false; el.disabled=false;
+          }
+        });
+      });
       async function loadFeatures() {
         const generation = ++featuresGeneration;
         const sitesRevision = sitesSaver.revision();
         const urlRevision = panelSwitchRevision;
         const smartRevision = smartSelectionRevision;
+        const toolbarRevisions = toolbarState.map(state => state.revision);
         if (!sitesLoaded) { document.getElementById('sites-save-status').textContent = '正在读取站点清单…'; document.getElementById('sites-load-retry').hidden = true; }
         try {
           const cfg = await tauri.core.invoke("config_get");
@@ -858,6 +893,16 @@ input.url-box { width: 100%; box-sizing: border-box; }
           }
           setFeatureToggle("autostart", cfg && cfg.autostart);
           setFeatureToggle("fullscreen", cfg && cfg.hide_on_fullscreen);
+          toolbarKeys.forEach((key, index) => {
+            const state = toolbarState[index];
+            if (state.saving || toolbarRevisions[index] !== state.revision) return;
+            const el = document.querySelector('[data-key="'+key+'"]');
+            state.value = !cfg || cfg[key] !== false;
+            state.loaded=true; el.checked=state.value; el.disabled=false;
+          });
+          if (toolbarState.every((state,index) => !state.saving && state.revision === toolbarRevisions[index])) {
+            document.getElementById('toolbar-actions-status').textContent='保存后下次划词生效；“⋯ → 设置”始终保留。';
+          }
           if (!smartSelectionSaving && smartRevision === smartSelectionRevision) {
             setSmartSelection(!cfg || cfg.privileged_capture !== false);
           }
@@ -874,6 +919,9 @@ input.url-box { width: 100%; box-sizing: border-box; }
           }
         } catch (e) {
           if (generation !== featuresGeneration) return;
+          if (toolbarState.some(state => !state.loaded)) {
+            document.getElementById('toolbar-actions-status').textContent='工具条设置读取失败：'+String(e)+'。请重新打开设置后重试。';
+          }
           if (!sitesLoaded) {
             const status = document.getElementById('sites-save-status'); status.dataset.state = 'error'; status.textContent = '读取站点失败：' + String(e) + '。请重试读取后再保存。';
             document.getElementById('sites-load-retry').hidden = false;
