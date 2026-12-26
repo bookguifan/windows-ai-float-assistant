@@ -36,9 +36,14 @@ test('package preserves indexed license bytes and hashes the final EXE and ZIP; 
   assert.equal(fs.readFileSync(path.join(options.output, 'HASH.txt'), 'utf8').trim(), sha('fixture executable').toUpperCase());
   assert.equal(fs.readFileSync(result.zip + '.sha256', 'utf8').trim(), `${sha(zip).toUpperCase()}  ${path.basename(result.zip)}`);
   const unpacked = path.join(options.output, 'unpacked');
+  // Read the actual ZIP independently of the PowerShell Archive module used to package it.
+  // Fail at extraction instead of reporting a misleading missing LICENSE on the next read.
   execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    'Expand-Archive -LiteralPath $env:FLOAT_TEST_ZIP -DestinationPath $env:FLOAT_TEST_UNPACK'],
+    "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+    '[System.IO.Compression.ZipFile]::ExtractToDirectory($env:FLOAT_TEST_ZIP, $env:FLOAT_TEST_UNPACK)'],
   { env: { ...process.env, FLOAT_TEST_ZIP: result.zip, FLOAT_TEST_UNPACK: unpacked } });
+  assert.deepEqual(fs.readdirSync(unpacked).sort(),
+    ['CHECKSUMS.csv', 'HASH.txt', 'LICENSE', 'RELEASE_NOTES.md', 'deepseek-float.exe']);
   assert.equal(fs.readFileSync(path.join(unpacked, 'LICENSE'), 'utf8'), 'fixture license\r\n');
   assert.equal(fs.readFileSync(path.join(unpacked, 'deepseek-float.exe'), 'utf8'), 'fixture executable');
   assert.equal(fs.readFileSync(path.join(unpacked, 'RELEASE_NOTES.md'), 'utf8'), 'candidate release notes');
